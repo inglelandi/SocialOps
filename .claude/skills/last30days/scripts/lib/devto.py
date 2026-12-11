@@ -155,6 +155,7 @@ def _fetch_rows(
     *,
     label: str,
     deadline: float,
+    partial_errors: list[str],
     headers: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch one page for a current window, or page through a past one.
@@ -176,7 +177,9 @@ def _fetch_rows(
         except Exception as exc:
             if page == 1:
                 raise
-            _log(f"{label}: page {page} failed ({exc}); keeping the {page - 1} pages fetched")
+            detail = f"{label}: page {page} failed ({exc})"
+            partial_errors.append(detail)
+            _log(f"{detail}; keeping the {page - 1} pages fetched")
             return rows
         rows.extend(batch)
         # top=N bounds the result set at from_date, so a short page is the end.
@@ -232,11 +235,15 @@ def search_devto(
     resolved_tags = resolve_tags(tags, depth)
     articles: dict[int, dict[str, Any]] = {}
     errors: list[str] = []
+    partial_errors: list[str] = []
 
     for tag in resolved_tags:
         params = {"tag": tag, "top": days, "per_page": TAG_PER_PAGE}
         try:
-            rows = _fetch_rows(ARTICLES_URL, params, to_date, label=f"tag '{tag}'", deadline=paging_deadline)
+            rows = _fetch_rows(
+                ARTICLES_URL, params, to_date, label=f"tag '{tag}'",
+                deadline=paging_deadline, partial_errors=partial_errors,
+            )
         except Exception as exc:
             errors.append(f"tag {tag}: {exc}")
             _log(f"tag feed failed for '{tag}': {exc}")
@@ -261,7 +268,7 @@ def search_devto(
         try:
             rows = _fetch_rows(
                 SEARCH_URL, params, to_date, label=f"search '{query}'",
-                deadline=paging_deadline, headers=_SEARCH_HEADERS,
+                deadline=paging_deadline, partial_errors=partial_errors, headers=_SEARCH_HEADERS,
             )
         except Exception as exc:
             errors.append(f"search: {exc}")
@@ -287,6 +294,8 @@ def search_devto(
         _log(f"search '{query}': kept {kept}, dropped {dropped} off-topic")
 
     result: dict[str, Any] = {"articles": list(articles.values()), "tags": resolved_tags, "errors": errors}
+    if partial_errors:
+        result["partial_error"] = "; ".join(partial_errors + errors)
     attempted = len(resolved_tags) + (1 if query else 0)
     if attempted and len(errors) == attempted:
         # Every endpoint failed: surface it so the run reports a source
@@ -333,10 +342,12 @@ def _strip_html(text: str) -> str:
     return html.unescape(text).strip()
 
 
-def _fetch_comments(article_id: str) -> list[dict[str, Any]]:
+def _fetch_comments(article_id: str, deadline: float | None = None) -> list[dict[str, Any]]:
+    if deadline is not None and time.monotonic() >= deadline:
+        return []
     url = f"{COMMENTS_URL}?{urllib.parse.urlencode({'a_id': article_id})}"
     try:
-        rows = _get_list(url)
+        rows = _get_list(url, deadline=deadline)
     except Exception as exc:
         _log(f"comments failed for article {article_id}: {exc}")
         return []
@@ -360,7 +371,11 @@ def _fetch_comments(article_id: str) -> list[dict[str, Any]]:
     return comments[:MAX_COMMENTS]
 
 
-def enrich_source_items(items: list[Any], top_k: int = ENRICH_LIMIT) -> list[Any]:
+def enrich_source_items(
+    items: list[Any],
+    top_k: int = ENRICH_LIMIT,
+    deadline: float | None = None,
+) -> list[Any]:
     """Attach top comments to the first ``top_k`` ranked SourceItems with comments.
 
     Runs from ``_finalize_items_by_source`` so the comment calls land on the
@@ -382,10 +397,24 @@ def enrich_source_items(items: list[Any], top_k: int = ENRICH_LIMIT) -> list[Any
         targets.append(item)
     if not targets:
         return items
+    wait_budget = ENRICH_WAIT_SECONDS
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _log("comment enrichment skipped: no time left")
+            return items
+        wait_budget = min(wait_budget, remaining)
     executor = ThreadPoolExecutor(max_workers=len(targets))
-    futures = {http.submit_with_context(executor, _fetch_comments, item.item_id): item for item in targets}
+    futures = {
+        (
+            http.submit_with_context(executor, _fetch_comments, item.item_id, deadline)
+            if deadline is not None
+            else http.submit_with_context(executor, _fetch_comments, item.item_id)
+        ): item
+        for item in targets
+    }
     try:
-        for future in as_completed(futures, timeout=ENRICH_WAIT_SECONDS):
+        for future in as_completed(futures, timeout=wait_budget):
             item = futures[future]
             item.metadata["top_comments"] = _remap_comments(
                 future.result(),
