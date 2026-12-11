@@ -5,9 +5,12 @@ from __future__ import annotations
 import copy
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import re
+import sys
 from typing import Any, Literal
 
-from . import health
+from . import dates, health
 
 
 def _drop_none(value: Any) -> Any:
@@ -75,6 +78,8 @@ class QueryPlan:
     polymarket_hints: dict[str, Any] | None = None
     # The run's own stories, which the jobs lane searches each board for.
     jobs_queries: list[str] = field(default_factory=list)
+    # Optional YouTube podcast channel handles/IDs for targeted episode inspection.
+    podcast_channels: list[str] = field(default_factory=list)
     # A person run: the identity gate fails closed even with no anchors.
     person_run: bool = False
 
@@ -103,6 +108,33 @@ class SourceItem:
     engagement_score: float | None = None
     source_quality: float | None = None
     local_rank_score: float | None = None
+
+
+def github_repo_count_time(item: SourceItem) -> datetime | None:
+    """UTC time of the GitHub metadata response, including older day-only receipts."""
+    metadata = item.metadata or {}
+    return (dates.parse_date(metadata.get("repo_counts_observed_at"))
+            or dates.parse_date(metadata.get("repo_counts_observed_on")))
+
+
+def github_repository_page(item: SourceItem) -> bool | None:
+    """True for a repository root, False for other pages, None for an unrecognized GitHub-source URL."""
+    if item.source != "github" or (item.metadata or {}).get("is_pr"):
+        return False
+    page = re.fullmatch(r"https?://(?:www\.)?github\.com(?:/([^?#]*))?(?:[?#][^\s]*)?", item.url or "", re.I)
+    if page is None:
+        return None
+    return re.fullmatch(r"[\w-]+/[\w.-]+/?", page[1] or "", re.ASCII) is not None
+
+
+def github_repo_counter_fields(item: SourceItem) -> tuple[str, ...]:
+    """The counters requested for this kind of repository card."""
+    labels = (item.metadata or {}).get("labels")
+    if not isinstance(labels, (list, tuple)) or not github_repository_page(item):
+        return ()
+    if any(label in labels for label in ("project-mode", "own-repo", "recent-push")):
+        return ("stars", "open_issues")
+    return ("stars",) if "external-repo" in labels else ()
 
 
 @dataclass
@@ -361,6 +393,13 @@ class RetrievalBundle:
     # what a healthy-looking run lost without branding the source partial.
     detail_by_source: dict[str, str] = field(default_factory=dict)
     lane_state_by_source: dict[str, RunOutcomeState] = field(default_factory=dict)
+    # Hard failures recorded via record_failure, kept separate from promoted
+    # lane_state_by_source entries so a sibling stream delivering items can
+    # revert a promoted lane state back to OK while hard failures stick.
+    failed_sources: set[str] = field(default_factory=set)
+    # Most specific raw failure state recorded via record_failure per source,
+    # preserved even when items_by_source causes source_status to show PARTIAL.
+    failure_state_by_source: dict[str, RunOutcomeState] = field(default_factory=dict)
     # The raw rows of the company's job board, kept until ranking is done so
     # the Jobs Digest can add the roles the run ranked highest. Never rendered.
     jobs_board_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -383,22 +422,64 @@ class RetrievalBundle:
         """Record a failure, preserving already-returned items as partial.
 
         AUTH_FAILED is preserved even when items exist, since the re-login
-        signal shouldn't be downgraded to generic PARTIAL guidance.
+        signal shouldn't be downgraded to generic PARTIAL guidance. Repeat
+        calls never downgrade an existing AUTH_FAILED or more-specific failure
+        state per ``health.FAILURE_SPECIFICITY``.
         """
         count = len(self.items_by_source.get(source, []))
+        previous = self.source_status.get(source)
+        prev_is_hard = (
+            source in self.failed_sources
+            or (
+                previous is not None
+                and previous.state not in (health.OK, NO_RESULTS)
+                and previous.fix_hint is not None
+            )
+        )
+        prev_raw = self.failure_state_by_source.get(source)
+        if prev_raw is None and prev_is_hard and previous is not None:
+            prev_raw = previous.state
+
+        if prev_is_hard and prev_raw is not None:
+            prev_rank = health.FAILURE_SPECIFICITY.get(prev_raw, 9)
+            new_rank = health.FAILURE_SPECIFICITY.get(state, 9)
+            if prev_raw == AUTH_FAILED or prev_rank <= new_rank:
+                winning_raw = prev_raw
+                winning_detail = (
+                    (previous.detail if previous and previous.detail else None)
+                    or detail
+                )
+                winning_attempted = (
+                    (previous.attempted if previous is not None else False)
+                    or attempted
+                )
+            else:
+                winning_raw = state
+                winning_detail = detail
+                winning_attempted = attempted
+        else:
+            winning_raw = state
+            winning_detail = detail
+            winning_attempted = attempted
+
+        self.failed_sources.add(source)
+        self.failure_state_by_source[source] = winning_raw
         # Preserve AUTH_FAILED even when items exist: it's an actionable signal
         # (re-login needed) that shouldn't be downgraded to PARTIAL.
-        if state == AUTH_FAILED:
+        if winning_raw == AUTH_FAILED:
             outcome_state: RunOutcomeState = AUTH_FAILED
         else:
-            outcome_state = PARTIAL if count else state
-        self.errors_by_source.setdefault(source, detail)
+            outcome_state = PARTIAL if count else winning_raw
+        if prev_is_hard:
+            self.errors_by_source[source] = winning_detail
+        else:
+            self.errors_by_source.setdefault(source, winning_detail)
         self.source_status[source] = SourceOutcome(
             source=source,
             state=outcome_state,
             items_returned=count,
-            attempted=attempted,
-            detail=detail,
+            attempted=winning_attempted,
+            detail=winning_detail,
             fix_hint="doctor",
         )
 
@@ -418,13 +499,37 @@ class RetrievalBundle:
         if not detail:
             return
         existing = self.detail_by_source.get(source)
-        if existing and detail not in existing:
-            detail = f"{existing}; {detail}"
+        if existing:
+            existing_clauses = [clause.strip() for clause in existing.split(";") if clause.strip()]
+            incoming_clauses = [clause.strip() for clause in detail.split(";") if clause.strip()]
+            if set(incoming_clauses).issubset(existing_clauses):
+                detail = existing
+            elif set(existing_clauses).issubset(incoming_clauses):
+                detail = "; ".join(dict.fromkeys(incoming_clauses))
+            else:
+                # Order merged clauses longest-first (Python's stable sort
+                # preserves arrival order on ties) so concurrent subqueries
+                # produce a deterministic leading detail regardless of finish order.
+                detail = "; ".join(
+                    sorted(
+                        dict.fromkeys(existing_clauses + incoming_clauses),
+                        key=lambda clause: -len(clause),
+                    )
+                )
         self.detail_by_source[source] = detail
         if state:
-            self.lane_state_by_source[source] = state
+            prev_lane_state = self.lane_state_by_source.get(source)
+            if (
+                prev_lane_state is None
+                or health.FAILURE_SPECIFICITY.get(state, 9)
+                < health.FAILURE_SPECIFICITY.get(prev_lane_state, 9)
+            ):
+                self.lane_state_by_source[source] = state
         current = self.source_status.get(source)
-        if current and current.state in (health.OK, NO_RESULTS):
+        if current and (
+            current.state in (health.OK, NO_RESULTS)
+            or source not in self.failed_sources
+        ):
             current.detail = detail
             current.lane_failure_state = self.lane_state_by_source.get(source)
 
@@ -433,7 +538,8 @@ class RetrievalBundle:
         self.items_by_source_and_query.setdefault((label, source), []).extend(items)
         self.items_by_source.setdefault(source, []).extend(items)
         previous = self.source_status.get(source)
-        state: RunOutcomeState = health.OK if items else NO_RESULTS
+        has_items = bool(self.items_by_source[source])
+        state: RunOutcomeState = health.OK if (items or has_items) else NO_RESULTS
         detail = None
         fix_hint = None
         if previous and previous.state == health.OK and not items:
@@ -444,18 +550,28 @@ class RetrievalBundle:
         if state in (health.OK, NO_RESULTS):
             detail = self.detail_by_source.get(source)
             lane_state = self.lane_state_by_source.get(source)
-            if state == NO_RESULTS and lane_state and not self.items_by_source[source]:
+            if state == NO_RESULTS and lane_state and not has_items:
                 # Nothing delivered and sub-requests failed: that is the
                 # failure, not a clean empty result.
                 state = lane_state
-        if previous and previous.state not in (health.OK, NO_RESULTS):
+        prev_is_hard = (
+            source in self.failed_sources
+            or (
+                previous is not None
+                and previous.state not in (health.OK, NO_RESULTS)
+                and previous.fix_hint is not None
+            )
+        )
+        if prev_is_hard and previous is not None and previous.state not in (health.OK, NO_RESULTS):
             # Preserve AUTH_FAILED state even when items are added: it's an
             # actionable signal (re-login needed) that shouldn't be downgraded
-            # to PARTIAL. Other failure states become PARTIAL when items exist.
+            # to PARTIAL. Other hard failure states become PARTIAL when items
+            # exist. Promoted lane_state values are not hard failures and
+            # revert to OK as soon as any sibling stream delivers items.
             if previous.state == AUTH_FAILED:
                 state = AUTH_FAILED
             else:
-                state = PARTIAL if self.items_by_source[source] else previous.state
+                state = PARTIAL if has_items else previous.state
             detail = previous.detail
             fix_hint = previous.fix_hint
         self.source_status[source] = SourceOutcome(
@@ -505,12 +621,58 @@ def query_plan_from_dict(payload: dict[str, Any]) -> QueryPlan:
         person_identity_anchors=list(payload.get("person_identity_anchors") or []),
         polymarket_hints=copy.deepcopy(payload.get("polymarket_hints")),
         jobs_queries=list(payload.get("jobs_queries") or []),
+        podcast_channels=list(payload.get("podcast_channels") or []),
         person_run=bool(payload.get("person_run", False)),
     )
 
 
+GITHUB_REPO_COUNTERS = frozenset({"stars", "open_issues"})
+_MAX_REPORT_COUNT = int(sys.float_info.max)
+
+
+def _saved_repo_count(value: object) -> int | Decimal | None:
+    """Parse a whole count without rounding older string or float encodings."""
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value >= 0 and value.is_integer() else None
+    if not isinstance(value, str):
+        return None
+    try:
+        count = Decimal(value)
+    except InvalidOperation:
+        return None
+    if count.is_finite() and count >= 0 and count == count.to_integral_value():
+        return count
+    return None
+
+
+def github_repo_count(value: object) -> int | None:
+    """Return an exact count within the range supported by numeric report consumers."""
+    count = _saved_repo_count(value)
+    if count is None or count > _MAX_REPORT_COUNT:
+        return None
+    return int(count)
+
+
+def engagement_value(item: SourceItem, field: str) -> Any:
+    """Read a metric for reporting while preserving its original archive representation."""
+    value = item.engagement.get(field) if isinstance(item.engagement, dict) else None
+    if item.source == "github" and field in GITHUB_REPO_COUNTERS:
+        return github_repo_count(value)
+    return value
+
+
 def source_item_from_dict(payload: dict[str, Any]) -> SourceItem:
-    meta = payload.get("metadata") or {}
+    meta = dict(payload.get("metadata") or {})
+    engagement = dict(payload.get("engagement") or {})
+    if payload["source"] == "github":
+        for key in GITHUB_REPO_COUNTERS.intersection(engagement):
+            if _saved_repo_count(engagement[key]) is None:
+                del engagement[key]
+        if GITHUB_REPO_COUNTERS.isdisjoint(engagement):
+            meta.pop("repo_counts_observed_at", None)
+            meta.pop("repo_counts_observed_on", None)
     return SourceItem(
         item_id=payload["item_id"],
         source=payload["source"],
@@ -521,11 +683,11 @@ def source_item_from_dict(payload: dict[str, Any]) -> SourceItem:
         container=payload.get("container"),
         published_at=payload.get("published_at"),
         date_confidence=payload.get("date_confidence") or "low",
-        engagement=dict(payload.get("engagement") or {}),
+        engagement=engagement,
         relevance_hint=float(_first_non_none(payload.get("relevance_hint"), 0.5)),
         why_relevant=payload.get("why_relevant") or "",
         snippet=payload.get("snippet") or "",
-        metadata=dict(meta),
+        metadata=meta,
         local_relevance=_first_non_none(payload.get("local_relevance"), meta.get("local_relevance")),
         freshness=_first_non_none(payload.get("freshness"), meta.get("freshness")),
         engagement_score=_first_non_none(payload.get("engagement_score"), meta.get("engagement_score")),
@@ -535,6 +697,12 @@ def source_item_from_dict(payload: dict[str, Any]) -> SourceItem:
 
 
 def candidate_from_dict(payload: dict[str, Any]) -> Candidate:
+    meta = dict(payload.get("metadata") or {})
+    stars = meta.get("github_stars")
+    if isinstance(stars, dict):
+        meta["github_stars"] = {
+            repo: count for repo, count in stars.items() if _saved_repo_count(count) is not None
+        }
     return Candidate(
         candidate_id=payload["candidate_id"],
         item_id=payload["item_id"],
@@ -557,7 +725,7 @@ def candidate_from_dict(payload: dict[str, Any]) -> Candidate:
         fun_score=float(payload["fun_score"]) if payload.get("fun_score") is not None else None,
         fun_explanation=payload.get("fun_explanation"),
         cluster_id=payload.get("cluster_id"),
-        metadata=dict(payload.get("metadata") or {}),
+        metadata=meta,
     )
 
 
@@ -694,30 +862,23 @@ def candidate_out_of_window(candidate: Candidate) -> bool:
     Candidates with no dated item at all are not treated as out of window — an
     unknown date is a coverage gap, not a stale item.
     """
+    start = dates.parse_date(candidate.metadata.get("range_from"))
+    end = dates.parse_date(candidate.metadata.get("range_to"))
+    if start is not None and end is not None:
+        start_day, end_day = start.date(), end.date()
+        has_dated_evidence = False
+        for item in candidate.source_items:
+            # Comment search can date the evidence even when the thread has no date.
+            for value in (item.published_at, (item.metadata or {}).get("matched_comment_date")):
+                parsed = dates.parse_date(value)
+                if parsed is not None:
+                    has_dated_evidence = True
+                    if start_day <= parsed.date() <= end_day:
+                        return False
+        return has_dated_evidence
+
     dated = [item for item in candidate.source_items if item.published_at]
-    if not dated:
-        return False
-
-    range_from = candidate.metadata.get("range_from")
-    range_to = candidate.metadata.get("range_to")
-    if range_from and range_to:
-        try:
-            start = datetime.fromisoformat(range_from).date()
-            end = datetime.fromisoformat(range_to).date()
-            for item in dated:
-                item_date = datetime.fromisoformat(item.published_at[:10]).date()
-                if start <= item_date <= end:
-                    return False
-                # A Reddit comment-search hit is in the window by the date of
-                # the comment it matched, whatever the thread's own date.
-                matched = (item.metadata or {}).get("matched_comment_date")
-                if matched and start <= datetime.fromisoformat(str(matched)[:10]).date() <= end:
-                    return False
-            return True
-        except (ValueError, TypeError):
-            pass
-
-    return all(item.date_confidence != "high" for item in dated)
+    return bool(dated) and all(item.date_confidence != "high" for item in dated)
 
 
 def candidate_best_published_at(candidate: Candidate) -> str | None:
@@ -771,6 +932,11 @@ def partition_freshness_verdicts(
     return public, private
 
 
+def _artifact_matches_source(key: str, source: str) -> bool:
+    """Match artifact keys by exact name or delimiter-bounded token segment."""
+    return re.search(rf"(?:^|[_\-]){re.escape(source)}(?:$|[_\-])", key.lower()) is not None
+
+
 def without_sources(report: Report, excluded_sources: set[str]) -> Report:
     """Return a deep-copied report with private source evidence removed.
 
@@ -805,28 +971,89 @@ def without_sources(report: Report, excluded_sources: set[str]) -> Report:
         for source, weight in clean.query_plan.source_weights.items()
         if source.lower() not in excluded
     }
+    rebuilt_subqueries: list[SubQuery] = []
     for subquery in clean.query_plan.subqueries:
-        subquery.sources[:] = [
+        remaining_sources = [
             source for source in subquery.sources if source.lower() not in excluded
         ]
+        if remaining_sources:
+            rebuilt_subqueries.append(
+                SubQuery(
+                    label=subquery.label,
+                    search_query=subquery.search_query,
+                    ranking_query=subquery.ranking_query,
+                    sources=remaining_sources,
+                    weight=subquery.weight,
+                )
+            )
+    clean.query_plan.subqueries = rebuilt_subqueries
 
     kept_candidates: list[Candidate] = []
     removed_candidate_ids: set[str] = set()
+    rehomed_candidate_ids: set[str] = set()
     for candidate in clean.ranked_candidates:
-        if candidate.source.lower() in excluded:
-            removed_candidate_ids.add(candidate.candidate_id)
-            continue
-        candidate.source_items = [
+        had_source_items = bool(candidate.source_items)
+        removed_items = [
+            item for item in candidate.source_items if item.source.lower() in excluded
+        ]
+        surviving_items = [
             item for item in candidate.source_items if item.source.lower() not in excluded
         ]
-        candidate.sources = [
+        if (had_source_items and not surviving_items) or (
+            not had_source_items and candidate.source.lower() in excluded
+        ):
+            removed_candidate_ids.add(candidate.candidate_id)
+            continue
+
+        candidate.source_items = surviving_items
+        if candidate.source.lower() in excluded:
+            primary = surviving_items[0]
+            candidate.item_id = primary.item_id
+            candidate.source = primary.source
+            candidate.title = primary.title
+            candidate.url = primary.url
+            candidate.snippet = primary.snippet or primary.body
+            candidate.explanation = None
+            candidate.fun_explanation = None
+            rehomed_candidate_ids.add(candidate.candidate_id)
+        elif removed_items and surviving_items and candidate.snippet:
+            removed_texts = {
+                text
+                for item in removed_items
+                for text in (item.snippet, item.body)
+                if text
+            }
+            if candidate.snippet in removed_texts:
+                primary = candidate_primary_item(candidate)
+                candidate.snippet = (primary.snippet or primary.body) if primary else ""
+
+        filtered_sources = [
             source for source in candidate.sources if source.lower() not in excluded
         ]
+        if not filtered_sources and surviving_items:
+            filtered_sources = list(dict.fromkeys(item.source for item in surviving_items))
+        elif (
+            (surviving_items or candidate.sources)
+            and candidate.source
+            and candidate.source.lower() not in {s.lower() for s in filtered_sources}
+        ):
+            filtered_sources = [candidate.source, *filtered_sources]
+        candidate.sources = filtered_sources
         candidate.native_ranks = {
             key: rank
             for key, rank in candidate.native_ranks.items()
             if key.rsplit(":", 1)[-1].lower() not in excluded
         }
+        provenance = candidate.metadata.get("provenance")
+        if isinstance(provenance, list):
+            candidate.metadata["provenance"] = [
+                entry
+                for entry in provenance
+                if not (
+                    isinstance(entry, dict)
+                    and str(entry.get("source") or "").lower() in excluded
+                )
+            ]
         kept_candidates.append(candidate)
     clean.ranked_candidates = kept_candidates
     candidate_by_id = {
@@ -834,6 +1061,7 @@ def without_sources(report: Report, excluded_sources: set[str]) -> Report:
     }
 
     kept_clusters: list[Cluster] = []
+    title_invalidated_ids = removed_candidate_ids | rehomed_candidate_ids
     for cluster in clean.clusters:
         original_ids = list(cluster.candidate_ids)
         cluster.candidate_ids = [
@@ -852,7 +1080,7 @@ def without_sources(report: Report, excluded_sources: set[str]) -> Report:
             for source in candidate_sources(candidate_by_id[candidate_id])
             if source.lower() not in excluded
         })
-        if private_drill or any(candidate_id in removed_candidate_ids for candidate_id in original_ids):
+        if private_drill or any(candidate_id in title_invalidated_ids for candidate_id in original_ids):
             cluster.title = candidate_by_id[cluster.representative_ids[0]].title
         kept_clusters.append(cluster)
     clean.clusters = kept_clusters
@@ -862,7 +1090,7 @@ def without_sources(report: Report, excluded_sources: set[str]) -> Report:
         if verdict.candidate_id in candidate_by_id
     ]
     for key in list(clean.artifacts):
-        if any(source in key.lower() for source in excluded):
+        if any(_artifact_matches_source(key, source) for source in excluded):
             del clean.artifacts[key]
     if private_drill:
         clean.drill_of = None
@@ -876,25 +1104,121 @@ def without_sources(report: Report, excluded_sources: set[str]) -> Report:
 DISCOVERY_EXPORT_SCHEMA_VERSION = "1.1"
 
 
+_GITHUB_OUTCOME_LABELS = {
+    "merged": "PR merged",
+    "closed_unmerged": "PR closed unmerged",
+    "unmerged": "PR unmerged as of",
+    "no_merge_recorded": "PR with no recorded merge",
+    "issue_closed": "Issue closed",
+    "issue": "Issue",
+    "pull_request": "Pull request",
+}
+
+
+def github_search_item(candidate: Candidate) -> SourceItem | None:
+    """Return the issue or PR whose URL the report actually cites."""
+    if candidate.source != "github" or not candidate.url:
+        return None
+    return next((item for item in candidate.source_items
+                 if item.source == "github" and item.url == candidate.url
+                 and isinstance((item.metadata or {}).get("github_search_outcome"), dict)), None)
+
+
+def github_search_status(item: SourceItem | None) -> str:
+    outcome = (item.metadata or {}).get("github_search_outcome") if item else None
+    if not isinstance(outcome, dict):
+        return ""
+    state = outcome.get("state")
+    label = _GITHUB_OUTCOME_LABELS.get(state) if isinstance(state, str) else None
+    if not label or state in ("issue", "pull_request", "no_merge_recorded"):
+        return label or ""
+    when = dates.parse_date(outcome.get("date"))
+    if not when:
+        return ""
+    status = f"{label} {when.date()}"
+    actor = item.metadata.get("github_merge_actor")
+    if state == "merged" and isinstance(actor, dict) and actor.get("date") == when.date().isoformat():
+        login = actor.get("login")
+        if isinstance(login, str) and re.fullmatch(r"[A-Za-z0-9_-]+(?:\[bot\])?", login):
+            bot_label = " (bot)" if actor.get("is_bot") and not login.endswith("[bot]") else ""
+            return f"{status} by {login}{bot_label}"
+    return status
+
+
+def github_review_evidence(item: SourceItem | None) -> tuple[str, str, str] | None:
+    """Return the review citation saved for this submission, including its original verdict."""
+    review = (item.metadata or {}).get("github_review") if item else None
+    if not isinstance(review, dict) or not all(
+        isinstance(review.get(key), str) and review[key] for key in ("author", "date", "state", "excerpt", "url")
+    ):
+        return None
+    if not re.fullmatch(re.escape(item.url) + r"#pullrequestreview-[0-9]+", review["url"]):
+        return None
+    label = f"Review by {review['author']} ({review['state']}, {review['date']})"
+    return label, review["excerpt"], review["url"]
+
+
 def _agent_summary(candidate: Candidate) -> str:
-    primary = candidate_primary_item(candidate)
-    return (
+    search_item = github_search_item(candidate)
+    primary = search_item or candidate_primary_item(candidate)
+    summary = (
         candidate.snippet
         or (primary.snippet if primary else "")
         or candidate.explanation
         or (primary.body if primary else "")
     )
+    if search_item:
+        body = search_item.metadata.get("github_search_body")
+        comments = search_item.metadata.get("top_comments")
+        if isinstance(body, str) and isinstance(comments, (list, tuple)):
+            discussion = []
+            for comment in comments[:3]:
+                if not isinstance(comment, dict):
+                    continue
+                excerpt = str(comment.get("excerpt") or "").strip()
+                if not excerpt:
+                    continue
+                author = " ".join(str(comment.get("author") or "").split())
+                label = f"Comment by {author}" if author else "Comment"
+                url = comment.get("url")
+                if isinstance(url, str) and re.fullmatch(
+                    re.escape(search_item.url) + r"#issuecomment-[0-9]+", url
+                ):
+                    discussion.append(f"{label}: {excerpt} — {url}")
+                else:
+                    discussion.append(f"{label}: {excerpt}")
+            if discussion:
+                summary = "\n".join(part for part in [body, *discussion] if part)
+        if review := github_review_evidence(search_item):
+            label, excerpt, url = review
+            summary = "\n".join(filter(None, [summary, f"{label}: {excerpt} — {url}"]))
+    status = github_search_status(search_item)
+    if status and summary:
+        return f"{status}. {summary}"
+    return status or summary
 
 
 def _agent_engagement(candidate: Candidate) -> dict[str, float | int]:
     primary = candidate_primary_item(candidate)
-    return dict(primary.engagement) if primary else {}
+    if primary is None:
+        return {}
+    engagement = dict(primary.engagement)
+    if primary.source == "github":
+        for field in GITHUB_REPO_COUNTERS.intersection(engagement):
+            count = github_repo_count(engagement[field])
+            if count is None:
+                del engagement[field]
+            else:
+                engagement[field] = count
+    return engagement
 
 
 _HEADLINE_ENGAGEMENT_FIELDS_BY_SOURCE = {
     "digg": ("postCount",),
+    "podcasts": ("views",),
     "reddit": ("score",),
     "stocktwits": ("likes", "reshares"),
+    "youtube": ("views",),
 }
 
 
@@ -917,12 +1241,12 @@ def _is_counter_field(field: str) -> bool:
     )
 
 
-def _headline_engagement(candidate: Candidate) -> float:
+def _headline_engagement(candidate: Candidate) -> int | float:
     """Return the primary item's largest native engagement counter."""
     engagement = _agent_engagement(candidate)
     preferred_fields = _HEADLINE_ENGAGEMENT_FIELDS_BY_SOURCE.get(candidate.source, ())
     preferred_values = [
-        float(engagement[field])
+        engagement[field]
         for field in preferred_fields
         if isinstance(engagement.get(field), (int, float))
         and not isinstance(engagement[field], bool)
@@ -931,13 +1255,13 @@ def _headline_engagement(candidate: Candidate) -> float:
         return max(preferred_values)
 
     values = [
-        float(value)
+        value
         for field, value in engagement.items()
         if _is_counter_field(field)
         and isinstance(value, (int, float))
         and not isinstance(value, bool)
     ]
-    return max(values, default=0.0)
+    return max(values, default=0)
 
 
 def _window_days(report: Report) -> int:
@@ -991,7 +1315,9 @@ def to_agent_export(
                 "summary": _agent_summary(representative) if representative else "",
                 "sources": list(cluster.sources),
                 "engagement_total": (
-                    int(engagement_total) if engagement_total.is_integer() else engagement_total
+                    int(engagement_total)
+                    if isinstance(engagement_total, float) and engagement_total.is_integer()
+                    else engagement_total
                 ),
             }
         )

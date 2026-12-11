@@ -46,6 +46,8 @@ _DISCOVERY_ENGAGEMENT_FIELDS = {
     "reddit": ("score", "num_comments"),
     "hackernews": ("points", "comments"),
     "devto": ("reactions", "comments"),
+    "v2ex": ("replies",),
+    "juejin": ("likes", "comments"),
     "digg": ("postCount", "uniqueAuthors"),
     "x": ("likes", "reposts", "replies", "quotes"),
 }
@@ -212,8 +214,20 @@ _TRAILING_INTENT_MODIFIER_RE = re.compile(
     r")\b[\s?.,:;!]*$",
     re.IGNORECASE,
 )
+_LEADING_INTENT_MODIFIER_RE = re.compile(
+    r"^(?:emerging|rising|upcoming|growing)(?:\s+|$)", re.IGNORECASE
+)
 
 _GENERIC_GROUNDING_MIN_TOKENS = 4
+_TOOL_NOUN_RE = re.compile(r"\b(?:skills?|tools?|plug-?ins?|extensions?)\b|技能|工具|插件|扩展", re.I)
+_TOOL_PURPOSE_RE = re.compile(r"\s+(?:for|to)\s+(.+)", re.I)
+_TOOL_TASK_SEPARATOR_RE = re.compile(r"[:：,，]|有哪些|有什么|推荐")
+_TOOL_JOIN_RE = re.compile(r"\s+(and|or|&)\s+", re.I)
+_TOOL_OR_RE = re.compile(r"\s+or\s+", re.I)
+_TOOL_AND_RE = re.compile(r"\s+(?:and|&)\s+", re.I)
+_LEADING_TOOL_HOSTS_RE = re.compile(
+    r"^(?:[A-Z][a-z][\w.-]*\s+)+(?:(?:and|or|&)\s+(?:[A-Z][a-z][\w.-]*\s+)+)*"
+)
 _GROUNDING_ANCHOR_MIN_LENGTH = 6
 _GROUNDING_LOW_SIGNAL_TOKENS = relevance.LOW_SIGNAL_QUERY_TOKENS | {"still", "work"}
 
@@ -260,6 +274,18 @@ UNTRUSTED_CONTENT_NOTICE = (
 )
 
 
+def candidate_sort_key(candidate: schema.Candidate) -> tuple:
+    """Global ordering for ranked candidates: in-window first, then final_score,
+    measured engagement (0 ahead of unknown None), best native rank, title."""
+    return (
+        1 if schema.candidate_out_of_window(candidate) else 0,
+        -candidate.final_score,
+        -(candidate.engagement if candidate.engagement is not None else -1),
+        min(candidate.native_ranks.values(), default=999),
+        candidate.title,
+    )
+
+
 def rerank_candidates(
     *,
     topic: str,
@@ -304,8 +330,14 @@ def rerank_candidates(
             response = provider.generate_json(
                 model, _build_prompt(topic, plan, shortlisted, primary_entity, resolved_handles=handles)
             )
-            _apply_llm_scores(shortlisted, response, resolved_handles=handles)
-        except (ValueError, KeyError, json.JSONDecodeError, OSError, http.HTTPError) as exc:
+            _apply_llm_scores(
+                shortlisted,
+                response,
+                primary_entity=primary_entity,
+                resolved_handles=handles,
+                subject_handles=subject,
+            )
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError, OSError, http.HTTPError) as exc:
             import sys
             print(f"[Rerank] LLM reranking failed, using local fallback: {type(exc).__name__}: {exc}", file=sys.stderr)
             _apply_fallback_scores(
@@ -335,15 +367,7 @@ def rerank_candidates(
         primary_handle=primary_handle,
     )
 
-    return sorted(
-        candidates,
-        key=lambda candidate: (
-            -candidate.final_score,
-            -(candidate.engagement or -1),
-            min(candidate.native_ranks.values(), default=999),
-            candidate.title,
-        ),
-    )
+    return sorted(candidates, key=candidate_sort_key)
 
 
 def _intent_hint_block(plan: schema.QueryPlan) -> str:
@@ -470,19 +494,42 @@ Scoring guidance:
 """.strip()
 
 
+def _parse_llm_score(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return max(0.0, min(100.0, value))
+
+
 def _apply_llm_scores(
-    candidates: list[schema.Candidate], payload: dict, *, resolved_handles: set[str] | None = None
+    candidates: list[schema.Candidate],
+    payload: dict,
+    *,
+    primary_entity: str = "",
+    resolved_handles: set[str] | None = None,
+    subject_handles: set[str] | None = None,
 ) -> None:
     handles = resolved_handles or set()
+    raw_scores = payload.get("scores") if isinstance(payload, dict) else None
+    if not isinstance(raw_scores, list):
+        raw_scores = []
     scores = {}
-    for row in payload.get("scores") or []:
+    for row in raw_scores:
         if not isinstance(row, dict):
             continue
         candidate_id = str(row.get("candidate_id") or "").strip()
         if not candidate_id:
             continue
+        parsed = _parse_llm_score(row.get("relevance"))
+        if parsed is None:
+            continue
         scores[candidate_id] = (
-            max(0.0, min(100.0, float(row.get("relevance") or 0.0))),
+            parsed,
             str(row.get("reason") or "").strip() or None,
         )
     for candidate in candidates:
@@ -490,7 +537,12 @@ def _apply_llm_scores(
             rerank_score, reason = scores[candidate.candidate_id]
             provenance = RERANK_PROVENANCE_LLM
         else:
-            rerank_score, reason = _fallback_tuple(candidate, resolved_handles=handles)
+            rerank_score, reason = _fallback_tuple(
+                candidate,
+                primary_entity=primary_entity,
+                resolved_handles=handles,
+                subject_handles=subject_handles,
+            )
             provenance = RERANK_PROVENANCE_FALLBACK
         candidate.rerank_score = rerank_score
         candidate.explanation = reason
@@ -736,6 +788,8 @@ def _apply_interaction_signal(
         if not targets:
             continue
         c.metadata = {**(c.metadata or {}), "interaction_targets": sorted(targets)}
+        if schema.candidate_out_of_window(c):
+            continue
         if not _first_party_floor_eligible(
             c, resolved_handles=resolved_handles, primary_entity=primary_entity, subject_handles=subject
         ):
@@ -767,8 +821,12 @@ def _apply_first_party_floor(
     for c in candidates:
         if not _is_first_party(c, resolved_handles):
             continue
-        if c.final_score < FIRST_PARTY_FLOOR and _first_party_floor_eligible(
-            c, resolved_handles=resolved_handles, primary_entity=primary_entity, subject_handles=subject
+        if (
+            not schema.candidate_out_of_window(c)
+            and c.final_score < FIRST_PARTY_FLOOR
+            and _first_party_floor_eligible(
+                c, resolved_handles=resolved_handles, primary_entity=primary_entity, subject_handles=subject
+            )
         ):
             c.final_score = FIRST_PARTY_FLOOR
         # Clear the entity-miss marker here, at the one site that knows the
@@ -779,6 +837,9 @@ def _apply_first_party_floor(
         # their own name in their own post.
         if c.explanation and "entity-miss" in c.explanation.lower():
             c.explanation = _FIRST_PARTY_EXPLANATION
+
+
+_ENGAGEMENT_SCORE_CAP = 100.0
 
 
 def _apply_engagement_rescue(
@@ -795,13 +856,24 @@ def _apply_engagement_rescue(
     a related handle's off-topic posts are excluded, preserving noise
     suppression.
     """
-    x_cands = [c for c in candidates if _is_x_candidate(c)]
+    x_cands = [
+        c for c in candidates
+        if _is_x_candidate(c) and not schema.candidate_out_of_window(c)
+    ]
     if len(x_cands) < 2:
         return
     subject = _subject_handles(primary_handle, topic)
-    engagements = sorted(_candidate_engagement(c) for c in x_cands)
-    n = len(engagements)
+    engagements: list[float] = []
     for c in x_cands:
+        raw = _candidate_engagement(c)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            engagements.append(0.0)
+        else:
+            engagements.append(float(raw))
+    n = len(engagements)
+    for c, e in zip(x_cands, engagements):
+        if e <= 0:
+            continue
         # A first-party post qualifies only through _first_party_floor_eligible
         # (which needs positive grounding); the bare grounding pass below would
         # wave a related handle's off-topic post through on a short topic.
@@ -813,9 +885,14 @@ def _apply_engagement_rescue(
             qualifies = _is_entity_grounded(c, primary_entity)
         if not qualifies:
             continue
-        e = _candidate_engagement(c)
-        # Percentile rank in [0, 1]: fraction of the X pool strictly below e.
-        percentile = sum(1 for v in engagements if v < e) / (n - 1)
+        below = sum(1 for v in engagements if v < e)
+        equal = sum(1 for v in engagements if v == e)
+        if e >= _ENGAGEMENT_SCORE_CAP:
+            # Posts clamped at the 0-100 engagement ceiling represent distinct
+            # viral counts; upper-rank preserves their top-tier rescue floor.
+            percentile = (below + equal - 1) / (n - 1)
+        else:
+            percentile = (below + 0.5 * (equal - 1)) / (n - 1)
         floor = _rescue_floor(percentile)
         if floor > c.final_score:
             c.final_score = floor
@@ -906,6 +983,131 @@ def _entity_grounding_verdict(haystack: str, primary_entity: str) -> bool | None
     return any(re.search(rf"\b{re.escape(token)}", haystack) for token in anchors)
 
 
+def _project_description(item: schema.SourceItem) -> str:
+    description = (item.metadata or {}).get("repo_description")
+    if isinstance(description, str):
+        return description
+    # Historical cards insert retrieval and release notes between the project
+    # header and the description. README and issue text follow the description.
+    body = item.body or ""
+    has_header = "\nProject: " in body or (body.startswith("Project: ") and "\n" in body)
+    card_text = body if has_header else (item.snippet or body)
+    historical = False
+    saved_description = ""
+    release_preview = False
+    for raw_line in card_text.splitlines():
+        line = raw_line.strip()
+        if not line or line == item.title or line.startswith("Project: "):
+            continue
+        if line in ("Repository counts, descriptions, README and issue status are current at retrieval.",
+                    "Descriptions, README and issue status are current at retrieval.") or (
+            line.startswith("Repository counts observed ") and line.endswith("current at retrieval.")
+        ):
+            historical = True
+            continue
+        if historical and not raw_line.startswith("  "):
+            continue
+        if line.startswith(("README:", "Top feature request:", "Top complaint:")):
+            break
+        if line.startswith(("Latest release:", "Release:", "No verified release evidence through ")):
+            if not historical:
+                break
+            saved_description = ""
+            release_preview = " - " in line
+            continue
+        if not historical:
+            return line
+        # The description is the last plain field before README/issue details.
+        # Release previews can contain indented Markdown lists and other lines.
+        if not release_preview or (
+            raw_line.startswith("  " + line) and not line.startswith(("- ", "* ", "+ ", "> ", "```"))
+        ):
+            saved_description = line
+    return saved_description
+
+
+def _tool_task_text(topic: str, tool: re.Match) -> str:
+    purpose = _TOOL_PURPOSE_RE.match(topic, tool.end())
+    if purpose:
+        return purpose[1]
+    prefix = topic[:tool.start()].strip()
+    if not prefix:
+        return ""
+    clauses = _TOOL_TASK_SEPARATOR_RE.split(prefix)
+    if len(clauses) > 1:
+        return clauses[-1]
+    # Preserve the whole capability following a named host, including
+    # alternatives such as "Claude Code PPT slide and HTML tools".
+    task, named_hosts = _LEADING_TOOL_HOSTS_RE.subn("", prefix, count=1)
+    if named_hosts:
+        return task
+    # Without a host boundary, use adjacent modifiers. Short leading groups
+    # such as "visual studio" may name another host in a platform comparison.
+    parts = _TOOL_JOIN_RE.split(prefix)
+    modifiers = []
+    for index in range(0, len(parts), 2):
+        words = parts[index].split()
+        if index < len(parts) - 1:
+            if len(words) <= 2:
+                continue
+            words = words[-2:]
+        elif not modifiers:
+            words = words[-1:]
+        if modifiers:
+            modifiers.append(parts[index - 1])
+        modifiers.append(" ".join(words))
+    return " ".join(modifiers)
+
+
+def _ground_shared_tool_task(phrases: list[str], text: str) -> list[str]:
+    """Keep a shared capability attached to its modifiers, e.g. two languages."""
+    if len(phrases) < 2:
+        return phrases
+    last_words = phrases[-1].split()
+    if len(last_words) < 2:
+        return phrases
+    scaffolding = relevance.STOPWORDS | relevance.LOW_SIGNAL_QUERY_TOKENS
+    if not any(len(set(part.lower().split()) - scaffolding) == 1 for part in phrases[:-1]):
+        return phrases
+    # "English and Chinese document translation" needs evidence for the
+    # shared task as well as one of the languages. Match complete words.
+    head = last_words[-1].casefold().strip(".,:;!?")
+    forms = {head, head + "s", head + "es"}
+    if len(head) > 3 and head.endswith("s") and not head.endswith("ss"):
+        forms.add(head[:-1])
+    if forms.isdisjoint(relevance.tokenize(text)):
+        return []
+    return [*phrases[:-1], last_words[0]]
+
+
+def _pinned_project_matches_task(candidate: schema.Candidate, topic: str) -> bool:
+    """A selected tool can describe the requested task without naming its host."""
+    if candidate.source != "github":
+        return False
+    item = schema.candidate_primary_item(candidate)
+    if not item or not signals.is_repo_snapshot(item):
+        return False
+    labels = (item.metadata or {}).get("labels")
+    if not isinstance(labels, (list, tuple)) or "project-mode" not in labels:
+        return False
+    tool = _TOOL_NOUN_RE.search(topic)
+    if not tool:
+        return False
+    name = (item.container or item.url).rstrip("/").rsplit("/", 1)[-1]
+    text = f"{name.replace('_', '-')} {_project_description(item)}"
+    # A shared modifier belongs to its own alternative. For example, a
+    # linting tool can satisfy "linting or English and Chinese translation".
+    for option in _TOOL_OR_RE.split(_tool_task_text(topic, tool)):
+        for phrase in _ground_shared_tool_task(_TOOL_AND_RE.split(option), text):
+            task = relevance.PreparedQuery(phrase)
+            if (
+                task.q_tokens - relevance.LOW_SIGNAL_QUERY_TOKENS
+                and relevance.token_overlap_relevance(task, text) >= FALLBACK_ENTITY_MISS_TOPIC_ESCAPE
+            ):
+                return True
+    return False
+
+
 def _fallback_tuple(
     candidate: schema.Candidate,
     *,
@@ -969,7 +1171,11 @@ def _fallback_tuple(
     # _entity_grounded for why grounding keys on the head token, not the phrase.
     if primary_entity:
         haystack = _candidate_haystack(candidate)
-        if haystack.strip() and not _entity_grounded(haystack, primary_entity):
+        if (
+            haystack.strip()
+            and not _entity_grounded(haystack, primary_entity)
+            and not _pinned_project_matches_task(candidate, primary_entity)
+        ):
             score -= ENTITY_MISS_PENALTY
             reason = "fallback-local-score (entity-miss demotion)"
     return max(0.0, min(100.0, score)), reason
@@ -978,12 +1184,12 @@ def _fallback_tuple(
 def _primary_entity(topic: str) -> str:
     """Extract the primary entity from the topic for grounding checks.
 
-    Strips intent-modifier suffixes (see planner._INTENT_MODIFIER_PATTERNS),
+    Strips leading trend and trailing intent modifiers (see planner._INTENT_MODIFIER_PATTERNS),
     trims trailing punctuation, collapses whitespace. Returns the empty
     string for topics that are all intent modifier with no entity, so
     callers can skip the grounding check.
     """
-    stripped = topic
+    stripped = _LEADING_INTENT_MODIFIER_RE.sub("", topic, count=1)
     while True:
         shortened = _TRAILING_INTENT_MODIFIER_RE.sub("", stripped, count=1)
         if shortened == stripped:
@@ -1223,7 +1429,7 @@ def score_fun(
         try:
             response = provider.generate_json(model, _build_fun_prompt(topic, pool))
             _apply_fun_scores(pool, response)
-        except (ValueError, KeyError, json.JSONDecodeError, OSError, http.HTTPError) as exc:
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError, OSError, http.HTTPError) as exc:
             import sys
             print(f"[FunJudge] LLM scoring failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             _apply_fun_fallback(pool)
@@ -1306,15 +1512,21 @@ def _extract_comment_text_scored(candidate: schema.Candidate) -> str:
 
 
 def _apply_fun_scores(candidates: list[schema.Candidate], payload: dict) -> None:
+    raw_scores = payload.get("scores") if isinstance(payload, dict) else None
+    if not isinstance(raw_scores, list):
+        raw_scores = []
     scores = {}
-    for row in payload.get("scores") or []:
+    for row in raw_scores:
         if not isinstance(row, dict):
             continue
         cid = str(row.get("candidate_id") or "").strip()
         if not cid:
             continue
+        parsed = _parse_llm_score(row.get("fun"))
+        if parsed is None:
+            continue
         scores[cid] = (
-            max(0.0, min(100.0, float(row.get("fun") or 0.0))),
+            parsed,
             str(row.get("reason") or "").strip() or None,
         )
     for c in candidates:
