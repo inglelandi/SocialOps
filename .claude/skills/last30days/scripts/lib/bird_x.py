@@ -19,10 +19,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .relevance import token_overlap_relevance as _compute_relevance
 
-# How many times to retry the bird-search subprocess when stdout is non-JSON
-# (typically an HTML anti-bot interstitial from Twitter's edge).
 MAX_JSON_DECODE_RETRIES = 2
-JSON_DECODE_RETRY_DELAY = 5.0  # seconds between retry attempts
+JSON_DECODE_RETRY_DELAY = 5.0
 
 
 def _leading_mentions(text: str) -> list:
@@ -42,53 +40,80 @@ def _first_of(*values):
             return v
     return None
 
-# Path to the vendored bird-search wrapper
 _BIRD_SEARCH_MJS = Path(__file__).parent / "vendor" / "bird-search" / "bird-search.mjs"
 
-# Depth configurations: number of results to request
 DEPTH_CONFIG = {
     "quick": 12,
     "default": 30,
     "deep": 60,
 }
 
-# Module-level credentials injected from .env config
 _credentials: Dict[str, str] = {}
+_SECRET_ENV_NAMES = ("AUTH_TOKEN", "CT0", "TWITTER_AUTH_TOKEN", "TWITTER_CT0")
+_seen_secrets: set[str] = set()
+_secrets_lock = threading.Lock()
 
-# The vendored bird-search client reads exactly this env surface, and the
-# node subprocess it spawns needs the node-runtime env (platform, locale,
-# TLS/proxy config) to run in every environment it runs in today. Ambient
-# BIRD_* vars pass through as well. Everything else in os.environ - unrelated
-# API keys, tokens, .env contents - must not reach the scan-excluded vendored
-# client (issue #1063). Mirrors the platform-var surface grok_x keeps for its
-# node child (grok_x._subprocess_env).
+
+def _secret_variants(value: Optional[str]) -> List[str]:
+    if not isinstance(value, str) or not value:
+        return []
+    variants: List[str] = []
+    for candidate in (value, value.strip()):
+        if len(candidate) >= 8:
+            variants.append(candidate)
+            escaped = json.dumps(candidate)[1:-1]
+            if escaped != candidate and len(escaped) >= 8:
+                variants.append(escaped)
+    return variants
+
+
+def _record_secret(value: Optional[str]) -> None:
+    variants = _secret_variants(value)
+    if not variants:
+        return
+    with _secrets_lock:
+        _seen_secrets.update(variants)
+
 _SUBPROCESS_ENV_ALLOWLIST = (
-    # Runtime / platform vars the node subprocess needs (mirrors grok_x)
     "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SystemRoot",
     "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SystemDrive", "COMSPEC",
     "PATHEXT", "TEMP", "TMP",
-    # Node TLS / proxy / CA config for custom-CA and proxied environments
     "NODE_ENV", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
     "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_USE_ENV_PROXY",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "no_proxy",
-    # X session cookies the vendored client reads from the environment
     "AUTH_TOKEN", "CT0", "TWITTER_AUTH_TOKEN", "TWITTER_CT0",
-    # Browser-cookie disable flag the client reads (cookies.js envFlagEnabled)
-    "LAST30DAYS_DISABLE_BROWSER_COOKIES",
+    "LAST30DAYS_DISABLE_BROWSER_COOKIES", "FROM_BROWSER", "BROWSER_CONSENT",
 )
+
+_BIRD_CAPTURE_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+def _set_credentials_only(auth_token: Optional[str], ct0: Optional[str]) -> None:
+    """Update injected AUTH_TOKEN/CT0 without altering browser-failover state."""
+    _record_secret(_credentials.get('AUTH_TOKEN'))
+    _record_secret(_credentials.get('CT0'))
+    if auth_token:
+        _record_secret(auth_token)
+        _credentials['AUTH_TOKEN'] = auth_token
+    else:
+        _credentials.pop('AUTH_TOKEN', None)
+    if ct0:
+        _record_secret(ct0)
+        _credentials['CT0'] = ct0
+    else:
+        _credentials.pop('CT0', None)
 
 
 def set_credentials(auth_token: Optional[str], ct0: Optional[str]):
     """Inject AUTH_TOKEN/CT0 from .env config so Node subprocesses can use them."""
-    if auth_token:
-        _credentials['AUTH_TOKEN'] = auth_token
-    if ct0:
-        _credentials['CT0'] = ct0
+    global _session_browser, _next_session
+    with _session_lock:
+        _set_credentials_only(auth_token, ct0)
+        _session_browser = None
+        _next_session = None
 
 
-# Browser-session failover: the browser that supplied the current session and
-# a callback that extracts the next browser's session after X rejects it.
 _session_browser: Optional[str] = None
 _next_session: Optional[Any] = None
 _session_lock = threading.Lock()
@@ -151,6 +176,8 @@ def _subprocess_env() -> Dict[str, str]:
         if key.startswith("BIRD_")
     })
     env.update(_credentials)
+    for secret_name in _SECRET_ENV_NAMES:
+        _record_secret(env.get(secret_name))
     # Hard-disable browser-cookie fallback so normal pipeline runs never hit
     # Safari/Chrome Keychain prompts during source detection or search.
     env["BIRD_DISABLE_BROWSER_COOKIES"] = "1"
@@ -171,12 +198,23 @@ def _scrub_credentials(text: str) -> str:
     otherwise carry it into user-facing output. Log lines get the same
     treatment because stderr is captured in agent harnesses.
     """
-    scrubbed = text
-    for name in ("AUTH_TOKEN", "CT0", "TWITTER_AUTH_TOKEN", "TWITTER_CT0"):
-        value = _credentials.get(name) or os.environ.get(name)
-        # Short values would match too much ordinary text to be worth it.
-        if value and len(value) >= 8:
-            scrubbed = scrubbed.replace(value, "<redacted>")
+    if not text:
+        return "" if text is None else text
+    scrubbed = str(text)
+    candidates: set[str] = set()
+    for name in _SECRET_ENV_NAMES:
+        cred_val = _credentials.get(name)
+        if cred_val:
+            _record_secret(cred_val)
+            candidates.update(_secret_variants(cred_val))
+        env_val = os.environ.get(name)
+        if env_val:
+            _record_secret(env_val)
+            candidates.update(_secret_variants(env_val))
+    with _secrets_lock:
+        candidates.update(_seen_secrets)
+    for secret in sorted(candidates, key=len, reverse=True):
+        scrubbed = scrubbed.replace(secret, "<redacted>")
     return scrubbed
 
 
@@ -269,7 +307,6 @@ def _date_filters(from_date: str, to_date: Optional[str] = None) -> str:
     if to_date is not None:
         end = date.fromisoformat(to_date)
         if end == date.max:
-            # No supported post date lies beyond this inclusive upper bound.
             return filters
         # The research window includes to_date; X's until bound is exclusive.
         until = end + timedelta(days=1)
@@ -311,7 +348,7 @@ def is_bird_authenticated() -> Optional[str]:
     return None
 
 
-_probe_cache: Optional[Optional[bool]] = "unset"  # "unset" | True | False | None
+_probe_cache: Optional[Optional[bool]] = "unset"
 
 
 def probe_works(timeout: int = 8) -> Optional[bool]:
@@ -331,13 +368,11 @@ def probe_works(timeout: int = 8) -> Optional[bool]:
         return False
     from datetime import datetime, timedelta, timezone
     since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
-    # @x (the platform's own account) posts frequently, so a no-error response
-    # means auth works even if this particular window is quiet.
     resp = _run_bird_search(f"from:x since:{since}", count=1, timeout=timeout)
     if isinstance(resp, dict) and resp.get("error"):
         err = str(resp.get("error")).lower()
         if "timed out" in err or "timeout" in err:
-            _probe_cache = None  # inconclusive — don't downgrade on a transient timeout
+            _probe_cache = None
             return None
         _probe_cache = False
         return False
@@ -379,12 +414,37 @@ def get_bird_status() -> Dict[str, Any]:
     return {
         "installed": installed,
         "authenticated": auth_source is not None,
-        "username": auth_source,  # Now returns auth source (e.g., "Safari", "env AUTH_TOKEN")
-        "can_install": True,  # Always vendored in v3.0.0
+        "username": auth_source,
+        "can_install": True,
     }
 
 
-def _invoke_bird_subprocess(query: str, count: int, timeout: int, top: bool = False):
+_MAX_NODE_TIMEOUT_MS = 2_147_483_647
+
+
+def _bird_timeout_ms(timeout: int, deadline: Optional[float]) -> int:
+    """Compute Node --timeout-ms with headroom before Python kills the child."""
+    budget_ms = max(1, int(timeout * 1000))
+    if deadline is not None:
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        budget_ms = min(budget_ms, remaining_ms)
+    if budget_ms > 1000:
+        headroom_ms = min(1500, budget_ms // 5)
+        budget_ms = max(250, budget_ms - headroom_ms)
+    elif budget_ms > 250:
+        budget_ms = max(1, budget_ms - budget_ms // 5)
+    return min(budget_ms, _MAX_NODE_TIMEOUT_MS)
+
+
+def _invoke_bird_subprocess(
+    query: str,
+    count: int,
+    timeout: int,
+    top: bool = False,
+    *,
+    deadline: Optional[float] = None,
+    cancel: Any = None,
+):
     """Invoke the vendored bird-search.mjs subprocess once.
 
     Returns (result, error_dict). If error_dict is non-None, treat it as the
@@ -393,25 +453,32 @@ def _invoke_bird_subprocess(query: str, count: int, timeout: int, top: bool = Fa
     and `result` is the SubprocResult; the caller decides whether to retry
     based on the result.stdout content.
     """
+    timeout_ms = _bird_timeout_ms(timeout, deadline)
     cmd = [
         "node", str(_BIRD_SEARCH_MJS),
-        query,
         "--count", str(count),
+        "--timeout-ms", str(timeout_ms),
         "--json",
     ]
     if top:
         cmd.append("--top")
+    cmd.extend(["--", query])
 
     try:
         result = subproc.run_with_timeout(
             cmd,
             timeout=timeout,
             env=_subprocess_env(),
+            cancel=cancel,
+            deadline_monotonic=deadline,
+            capture_limit_bytes=_BIRD_CAPTURE_LIMIT_BYTES,
         )
     except subproc.SubprocTimeout:
+        if cancel is not None and cancel.is_set():
+            return None, {"error": "bird: research cancelled", "items": []}
         return None, {"error": f"Search timed out after {timeout}s", "items": []}
     except Exception as e:
-        return None, {"error": str(e), "items": []}
+        return None, {"error": _scrub_credentials(str(e)), "items": []}
 
     return result, None
 
@@ -432,6 +499,30 @@ def _invalid_json_error(
     }
 
 
+def _usable_item_count(response: Any) -> int:
+    """Count raw tweets in a Bird response that parse_bird_response will keep."""
+    if isinstance(response, list):
+        raw_items = response
+    elif isinstance(response, dict):
+        raw_items = response.get("items", response.get("tweets", []))
+    else:
+        return 0
+    if not isinstance(raw_items, list):
+        return 0
+    count = 0
+    for tweet in raw_items:
+        if not isinstance(tweet, dict):
+            continue
+        url = tweet.get("permanent_url") or tweet.get("url", "")
+        if not url and tweet.get("id"):
+            author = tweet.get("author") or tweet.get("user") or {}
+            if isinstance(author, dict) and (author.get("username") or author.get("screen_name")):
+                url = "ok"
+        if url:
+            count += 1
+    return count
+
+
 def _run_bird_search(
     query: str,
     count: int,
@@ -448,27 +539,45 @@ def _run_bird_search(
     rest of the run. Without a usable alternate, the error names the browser
     whose session failed so the report says what to fix.
     """
+    best_partial: Optional[Dict[str, Any]] = None
+    best_partial_count = 0
+
+    def _keep_best_partial(
+        current: Dict[str, Any], current_error: str, current_count: int
+    ) -> Dict[str, Any]:
+        if best_partial is None or current_count >= best_partial_count:
+            return current
+        if current_error:
+            return {**best_partial, "error": _scrub_credentials(current_error)}
+        return best_partial
+
     while True:
         started_with = _credentials.get('AUTH_TOKEN')
         response = _run_bird_search_once(
             query, count, timeout, deadline=deadline, cancel=cancel, top=top,
         )
         error = str(response.get("error") or "") if isinstance(response, dict) else ""
+        usable_count = _usable_item_count(response)
         if not error or not _session_suspect(error):
+            if best_partial is not None and usable_count < best_partial_count and (error or usable_count == 0):
+                return _keep_best_partial(response, error, usable_count)
             return response
+        if usable_count > best_partial_count:
+            best_partial = response
+            best_partial_count = usable_count
         if cancel is not None and cancel.is_set():
-            return response
+            return _keep_best_partial(response, error, usable_count)
         failed_browser = _session_browser
-        # Never start browser reads (possible Keychain prompts) once the
-        # search budget can no longer fit a retry.
         if deadline is not None and _clamped_bird_timeout(timeout, deadline) is None:
-            return _annotate_session_error(response, error, failed_browser)
+            chosen = _keep_best_partial(response, error, usable_count)
+            return _annotate_session_error(chosen, error, failed_browser)
         wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
         if not _session_lock.acquire(timeout=wait):
-            return _annotate_session_error(response, error, failed_browser)
+            chosen = _keep_best_partial(response, error, usable_count)
+            return _annotate_session_error(chosen, error, failed_browser)
         try:
             if _credentials.get('AUTH_TOKEN') != started_with:
-                switched = True  # another search already moved to a new session
+                switched = True
             else:
                 switched = False
                 failed_browser = _session_browser
@@ -478,7 +587,7 @@ def _run_bird_search(
                 )
                 if nxt:
                     auth_token, ct0, browser = nxt
-                    set_credentials(auth_token, ct0)
+                    _set_credentials_only(auth_token, ct0)
                     _session_browser_update(browser)
                     log.source_log(
                         "X/bird",
@@ -491,17 +600,19 @@ def _run_bird_search(
         if switched:
             timeout = _clamped_bird_timeout(timeout, deadline)
             if timeout is None:
-                return response
+                return _keep_best_partial(response, error, usable_count)
             continue
-        return _annotate_session_error(response, error, failed_browser)
+        chosen = _keep_best_partial(response, error, usable_count)
+        return _annotate_session_error(chosen, error, failed_browser)
 
 
 def _annotate_session_error(
     response: Dict[str, Any], error: str, failed_browser: Optional[str]
 ) -> Dict[str, Any]:
     """Name the browser whose X session failed so the report says what to fix."""
+    error = _scrub_credentials(error)
     if not failed_browser:
-        return response
+        return {**response, "error": error} if "error" in response else response
     if _session_rejected(error):
         return {
             **response,
@@ -566,14 +677,21 @@ def _run_bird_search_once(
                 return _invalid_json_error(
                     attempt, last_decode_error, budget_exhausted=True,
                 )
-        result, terminal_error = _invoke_bird_subprocess(query, count, attempt_timeout, top=top)
+        result, terminal_error = _invoke_bird_subprocess(
+            query,
+            count,
+            attempt_timeout,
+            top=top,
+            deadline=deadline,
+            cancel=cancel,
+        )
         if terminal_error is not None:
             return terminal_error
 
         output = result.stdout.strip()
         if result.returncode != 0:
             if not output:
-                error = result.stderr.strip() or "Bird search failed"
+                error = _scrub_credentials(result.stderr.strip()) or "Bird search failed"
                 return {"error": error, "items": []}
             # Windows/Node 24: the vendored Bird CLI uses native fetch (undici),
             # and calling process.exit() while keep-alive sockets are still
@@ -588,17 +706,15 @@ def _run_bird_search_once(
         try:
             parsed = json.loads(output)
         except json.JSONDecodeError as e:
-            # Twitter's edge sometimes serves an HTML anti-bot interstitial
-            # in place of JSON. Tag the failure shape so it's distinguishable
-            # from "no results" in logs, then retry the subprocess.
             looks_html = output.lstrip().lower().startswith(("<!doctype", "<html", "<"))
             attempt_num = attempt + 1
+            scrubbed_output = _scrub_credentials(output)
             log_msg = (
                 f"Bird search returned non-JSON stdout "
                 f"(looks_html={looks_html}, attempt {attempt_num}/{MAX_JSON_DECODE_RETRIES}, "
-                f"first 80 chars: {output[:80]!r})"
+                f"first 80 chars: {scrubbed_output[:80]!r})"
             )
-            last_decode_error = str(e)
+            last_decode_error = _scrub_credentials(str(e))
             if attempt_num < MAX_JSON_DECODE_RETRIES:
                 if deadline is not None and (
                     deadline - time.monotonic() < JSON_DECODE_RETRY_DELAY + 1
@@ -626,9 +742,10 @@ def _run_bird_search_once(
 
         if isinstance(parsed, list):
             return {"items": parsed}
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return {**parsed, "error": _scrub_credentials(str(parsed["error"]))}
         return parsed
 
-    # Defensive fallthrough — loop should always return above.
     return {
         "error": f"Bird search exhausted retries: {last_decode_error}",
         "items": [],
@@ -668,6 +785,20 @@ def _budget_stop(
     return response
 
 
+def _extract_subject_preserving_phrases(terms: list[str]) -> tuple[list[str], list[str]]:
+    phrases: Dict[str, str] = {}
+    protected_terms = []
+    for index, term in enumerate(terms):
+        if term.startswith('"'):
+            marker = f"{_PHRASE_MARKER}{index}"
+            phrases[marker] = term
+            term = marker
+        protected_terms.append(term)
+    core_subject = _extract_core_subject(" ".join(protected_terms))
+    core_terms = _topic_query_terms(" ".join(phrases.get(word, word) for word in core_subject.split()))
+    return core_terms, list(phrases.values())
+
+
 def search_x(
     topic: str,
     from_date: str,
@@ -704,19 +835,7 @@ def search_x(
         return {"error": "bird: chain budget exhausted", "items": []}
 
     terms = _topic_query_terms(topic)
-    # Protect literal phrases from the shared subject extractor's casing,
-    # noise filtering, and word cap.
-    phrases = {}
-    protected_terms = []
-    for index, term in enumerate(terms):
-        if term.startswith('"'):
-            marker = f"{_PHRASE_MARKER}{index}"
-            phrases[marker] = term
-            term = marker
-        protected_terms.append(term)
-    core_subject = _extract_core_subject(" ".join(protected_terms))
-    core_terms = _topic_query_terms(" ".join(phrases.get(word, word) for word in core_subject.split()))
-    exact_phrases = list(phrases.values())
+    core_terms, exact_phrases = _extract_subject_preserving_phrases(terms)
     retry_keywords = exact_phrases + [term for term in core_terms if not term.startswith('"')]
     core_topic = " ".join(core_terms).replace('"', "")
     date_filters = _date_filters(from_date, to_date)
@@ -728,10 +847,8 @@ def search_x(
     response = _run_bird_search(query, count, timeout, deadline=deadline, **search_kwargs)
     last_clean_response = response if not response.get("error") else None
 
-    # Check if we got results
     items = parse_bird_response(response, query=core_topic)
 
-    # Retry with OR groups for multi-word queries (X supports OR operator)
     if not items and len(core_terms) >= 2:
         from .query import extract_compound_terms
         alternatives = exact_phrases
@@ -749,7 +866,6 @@ def search_x(
                 last_clean_response = response
             items = parse_bird_response(response, query=core_topic)
 
-    # Retry with fewer keywords if still 0 results and query has 3+ words
     query = ""
     if not items and len(retry_keywords) > 2:
         query = _fit_query(retry_keywords[:2], date_filters)
@@ -763,7 +879,6 @@ def search_x(
             last_clean_response = response
         items = parse_bird_response(response, query=core_topic)
 
-    # Last-chance retry: use strongest remaining token (often the product name)
     if not items:
         low_signal = {
             'trendiest', 'trending', 'hottest', 'hot', 'popular', 'viral',
@@ -773,12 +888,6 @@ def search_x(
         candidates = [term for term in retry_keywords if term not in low_signal]
         query = ""
         if candidates:
-            # Keep an entity anchor (the first distinctive topic token) in the
-            # retry so it can't collapse to a bare generic token like "compound"
-            # and flood the X pool with off-topic noise. Add the strongest
-            # (longest) distinctive token when it differs from the anchor;
-            # otherwise query the anchor alone. Better to return 0 than to
-            # over-broaden to an unanchored generic term.
             anchor = candidates[0]
             strongest = max(candidates, key=len)
             anchored_terms = [anchor] if strongest == anchor else [anchor, strongest]
@@ -791,10 +900,11 @@ def search_x(
             response = _run_bird_search(query, count, timeout, deadline=deadline, **search_kwargs)
             if not response.get("error"):
                 last_clean_response = response
+            items = parse_bird_response(response, query=core_topic)
 
     if cancel is not None and cancel.is_set():
         return {**response, "error": "bird: research cancelled"}
-    if response.get("error") and last_clean_response is not None:
+    if response.get("error") and not items and last_clean_response is not None:
         _log("Optional retry failed after a clean empty response; preserving no-results outcome")
         return last_clean_response
     return response
@@ -832,6 +942,8 @@ def search_handles(
     Returns:
         List of raw item dicts (same format as parse_bird_response output).
     """
+    if not handles:
+        return []
     core_topic = _extract_core_subject(topic) if topic else None
     date_filters = _date_filters(from_date, to_date)
 
@@ -845,25 +957,39 @@ def search_handles(
             _note("bird handle research cancelled or timed out")
             return []
         handle = handle.lstrip("@")
-        # Always unfiltered: pull the timeline, rank by topic relevance below.
         query = f"from:{handle} {date_filters}"
 
+        timeout_ms = _bird_timeout_ms(timeout, deadline)
         cmd = [
             "node", str(_BIRD_SEARCH_MJS),
-            query,
             "--count", str(count_per),
+            "--timeout-ms", str(timeout_ms),
             "--json",
+            "--",
+            query,
         ]
 
         try:
-            result = subproc.run_with_timeout(cmd, timeout=timeout, env=_subprocess_env())
+            result = subproc.run_with_timeout(
+                cmd,
+                timeout=timeout,
+                env=_subprocess_env(),
+                cancel=cancel,
+                deadline_monotonic=deadline,
+                capture_limit_bytes=_BIRD_CAPTURE_LIMIT_BYTES,
+            )
         except subproc.SubprocTimeout:
-            _log(f"Handle search timed out for @{handle}")
-            _note(f"@{handle}: bird-search timed out after 15s")
+            if cancel is not None and cancel.is_set():
+                _log(f"Handle search cancelled for @{handle}")
+                _note(f"@{handle}: bird-search cancelled")
+            else:
+                _log(f"Handle search timed out for @{handle}")
+                _note(f"@{handle}: bird-search timed out after {timeout}s")
             return []
         except OSError as e:
-            _log(f"Handle search error for @{handle}: {e}")
-            _note(f"@{handle}: could not spawn bird-search ({e})")
+            err = _scrub_credentials(str(e))
+            _log(f"Handle search error for @{handle}: {err}")
+            _note(f"@{handle}: could not spawn bird-search ({err})")
             return []
 
         output = result.stdout.strip()
@@ -875,8 +1001,8 @@ def search_handles(
                     f"({_scrub_credentials(result.stderr.strip())[:160] or 'no stderr'})"
                 )
                 return []
-            # Windows/Node 24: benign libuv assertion can cause non-zero exit
-            # AFTER valid JSON is written to stdout. Trust stdout content.
+            # Windows/Node 24 benign libuv assertion or partial-page JSON error:
+            # stdout carries the JSON payload.
 
         if not output:
             return []
@@ -887,9 +1013,11 @@ def search_handles(
             _log(f"Invalid JSON from handle search for @{handle}")
             _note(f"@{handle}: bird-search returned invalid JSON")
             return []
+        if isinstance(response, dict) and response.get("error"):
+            err = _scrub_credentials(str(response["error"]))
+            _log(f"Handle search error for @{handle}: {err}")
+            _note(f"@{handle}: {err[:160]}")
         items = parse_bird_response(response, query=core_topic)
-        # Log on success/empty too (not only on failure): a silent handle search
-        # made the from: query look like it never ran and caused wrong diagnoses.
         _log(f"Searching: {query} -> {len(items)} results")
         return items
 
@@ -933,6 +1061,8 @@ def search_mentions(
     Returns:
         List of raw item dicts (same format as parse_bird_response output).
     """
+    if not handles:
+        return []
     date_filters = _date_filters(from_date, to_date)
 
     def _note(msg: str) -> None:
@@ -946,30 +1076,48 @@ def search_mentions(
             return []
         handle = handle.lstrip("@")
         query = f"@{handle} {date_filters}"
+        timeout_ms = _bird_timeout_ms(timeout, deadline)
         cmd = [
             "node", str(_BIRD_SEARCH_MJS),
-            query,
             "--count", str(count_per),
+            "--timeout-ms", str(timeout_ms),
             "--json",
+            "--",
+            query,
         ]
         try:
-            result = subproc.run_with_timeout(cmd, timeout=timeout, env=_subprocess_env())
+            result = subproc.run_with_timeout(
+                cmd,
+                timeout=timeout,
+                env=_subprocess_env(),
+                cancel=cancel,
+                deadline_monotonic=deadline,
+                capture_limit_bytes=_BIRD_CAPTURE_LIMIT_BYTES,
+            )
         except subproc.SubprocTimeout:
-            _log(f"Mention search timed out for @{handle}")
-            _note(f"@{handle}: bird-search timed out after 15s")
+            if cancel is not None and cancel.is_set():
+                _log(f"Mention search cancelled for @{handle}")
+                _note(f"@{handle}: bird-search cancelled")
+            else:
+                _log(f"Mention search timed out for @{handle}")
+                _note(f"@{handle}: bird-search timed out after {timeout}s")
             return []
         except OSError as e:
-            _log(f"Mention search error for @{handle}: {e}")
-            _note(f"@{handle}: could not spawn bird-search ({e})")
-            return []
-        if result.returncode != 0:
-            _log(f"Mention search failed for @{handle}: {_scrub_credentials(result.stderr.strip())}")
-            _note(
-                f"@{handle}: bird-search exited {result.returncode} "
-                f"({_scrub_credentials(result.stderr.strip())[:160] or 'no stderr'})"
-            )
+            err = _scrub_credentials(str(e))
+            _log(f"Mention search error for @{handle}: {err}")
+            _note(f"@{handle}: could not spawn bird-search ({err})")
             return []
         output = result.stdout.strip()
+        if result.returncode != 0:
+            if not output:
+                _log(f"Mention search failed for @{handle}: {_scrub_credentials(result.stderr.strip())}")
+                _note(
+                    f"@{handle}: bird-search exited {result.returncode} "
+                    f"({_scrub_credentials(result.stderr.strip())[:160] or 'no stderr'})"
+                )
+                return []
+            # Windows/Node 24 benign libuv assertion or partial-page JSON error:
+            # stdout carries the JSON payload.
         if not output:
             return []
         try:
@@ -978,9 +1126,11 @@ def search_mentions(
             _log(f"Invalid JSON from mention search for @{handle}")
             _note(f"@{handle}: bird-search returned invalid JSON")
             return []
+        if isinstance(response, dict) and response.get("error"):
+            err = _scrub_credentials(str(response["error"]))
+            _log(f"Mention search error for @{handle}: {err}")
+            _note(f"@{handle}: {err[:160]}")
         items = parse_bird_response(response, query=None)
-        # ABOUT lane = OTHERS mentioning the handle. Drop the handle's own tweets
-        # (the FROM lane already covers those); identify by the status URL author.
         hl = handle.lower()
         # The Bird API may return either x.com or twitter.com permalinks, so
         # match both when excluding the handle's own tweets.
@@ -1013,13 +1163,12 @@ def parse_bird_response(response: Dict[str, Any], query: str = "") -> List[Dict[
     """
     items = []
 
-    # Check for errors
-    if "error" in response and response["error"]:
-        _log(f"Bird error: {response['error']}")
-        return items
+    if isinstance(response, dict) and "error" in response and response["error"]:
+        _log(f"Bird error: {_scrub_credentials(str(response['error']))}")
 
-    # Bird returns a list of tweets directly or under a key
-    raw_items = response if isinstance(response, list) else response.get("items", response.get("tweets", []))
+    raw_items = response if isinstance(response, list) else (
+        response.get("items", response.get("tweets", [])) if isinstance(response, dict) else []
+    )
 
     if not isinstance(raw_items, list):
         return items
@@ -1028,10 +1177,8 @@ def parse_bird_response(response: Dict[str, Any], query: str = "") -> List[Dict[
         if not isinstance(tweet, dict):
             continue
 
-        # Extract URL - Bird uses permanent_url or we construct from id
         url = tweet.get("permanent_url") or tweet.get("url", "")
         if not url and tweet.get("id"):
-            # Try different field structures Bird might use
             author = tweet.get("author", {}) or tweet.get("user", {})
             screen_name = author.get("username") or author.get("screen_name", "")
             if screen_name:
@@ -1040,34 +1187,27 @@ def parse_bird_response(response: Dict[str, Any], query: str = "") -> List[Dict[
         if not url:
             continue
 
-        # Parse date from created_at/createdAt (e.g., "Wed Jan 15 14:30:00 +0000 2026")
         date = None
         created_at = tweet.get("createdAt") or tweet.get("created_at", "")
         if created_at:
             try:
-                # Try ISO format first (e.g., "2026-02-03T22:33:32Z")
-                # Check for ISO date separator, not just "T" (which appears in "Tue")
                 if len(created_at) > 10 and created_at[10] == "T":
                     dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
                 else:
-                    # Twitter format: "Wed Jan 15 14:30:00 +0000 2026"
                     dt = datetime.strptime(created_at, "%a %b %d %H:%M:%S %z %Y")
                 date = dt.strftime("%Y-%m-%d")
             except (ValueError, TypeError):
                 pass
 
-        # Extract user info (Bird uses author.username, older format uses user.screen_name)
         author = tweet.get("author", {}) or tweet.get("user", {})
         author_handle = author.get("username") or author.get("screen_name", "") or tweet.get("author_handle", "")
 
-        # Build engagement dict (Bird uses camelCase: likeCount, retweetCount, etc.)
         engagement = {
             "likes": _first_of(tweet.get("likeCount"), tweet.get("like_count"), tweet.get("favorite_count")),
             "reposts": _first_of(tweet.get("retweetCount"), tweet.get("retweet_count")),
             "replies": _first_of(tweet.get("replyCount"), tweet.get("reply_count")),
             "quotes": _first_of(tweet.get("quoteCount"), tweet.get("quote_count")),
         }
-        # Convert to int where possible
         for key in engagement:
             if engagement[key] is not None:
                 try:
@@ -1075,20 +1215,16 @@ def parse_bird_response(response: Dict[str, Any], query: str = "") -> List[Dict[
                 except (ValueError, TypeError):
                     engagement[key] = None
 
-        # Build normalized item
         text = str(tweet.get("text", tweet.get("full_text", ""))).strip()[:500]
         item = {
             "id": f"X{i+1}",
             "text": text,
             "url": url,
             "author_handle": author_handle.lstrip("@"),
-            # Leading @mentions parsed from the post text identify who a reply is
-            # directed at (X replies open with the target handle(s)). Used by the
-            # interaction-signal classifier in rerank.
             "mentioned_handles": _leading_mentions(text),
             "date": date,
             "engagement": engagement if any(v is not None for v in engagement.values()) else None,
-            "why_relevant": "",  # Bird doesn't provide relevance explanations
+            "why_relevant": "",
             "relevance": _compute_relevance(query, str(tweet.get("text", ""))) if query else 0.7,
         }
 

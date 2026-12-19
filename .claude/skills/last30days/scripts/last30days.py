@@ -9,12 +9,15 @@ import argparse
 import atexit
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import signal
 import sqlite3
+import stat
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -46,6 +49,8 @@ def ensure_supported_python(version_info: tuple[int, int, int] | object | None =
 
 ensure_supported_python()
 
+sys.dont_write_bytecode = True
+
 if os.name == "nt":
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -54,8 +59,8 @@ if os.name == "nt":
 SCRIPT_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from lib import company_resolve, competitors as competitors_mod, corpus, dates, discovery_handoff, env, fetch_memo, freshness, health, html_render, http, patents, permission_preflight, person, pipeline, proxy, reddit, reddit_arctic, reddit_discover, reddit_envelope, reddit_health, reddit_search, reddit_session, registers, render, report_checklist, schema, shortform_envelope, subproc, ui, web_search_keyless, x_envelope, yahoo_finance
-from lib.private_files import replace_private_text
+from lib import company_resolve, competitors as competitors_mod, corpus, dates, discovery_handoff, env, fetch_memo, freshness, health, html_render, http, patents, permission_preflight, person, pipeline, proxy, reddit, reddit_arctic, reddit_discover, reddit_envelope, reddit_health, reddit_search, reddit_session, registers, render, report_checklist, schema, shortform_envelope, subproc, treg, ui, web_search_keyless, x_envelope, yahoo_finance
+from lib.private_files import preserve_report_access, replace_private_text, replace_staged_file
 
 atexit.register(subproc.cleanup_children)
 
@@ -108,7 +113,7 @@ def parse_search_flag(raw: str, flag_name: str = "--search") -> list[str]:
         if not source:
             continue
         normalized = pipeline.SEARCH_ALIAS.get(source, source)
-        if normalized not in pipeline.MOCK_AVAILABLE_SOURCES:
+        if normalized not in pipeline.KNOWN_SEARCH_SOURCES:
             raise SystemExit(f"Unknown search source in {flag_name}: {source}")
         if normalized not in sources:
             sources.append(normalized)
@@ -122,6 +127,38 @@ def parse_as_of_date_arg(value: str) -> str:
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return parsed
+
+def _research_lookback_days(value: int | None) -> int:
+    """An omitted research window uses 30 days. Zero selects just the end date."""
+    return 30 if value is None else value
+
+
+def parse_lookback_days_arg(value: str) -> int:
+    """Validate --days/--lookback-days as an integer window in 0..3650.
+
+    Zero is accepted: it asks for a single-day (as-of/today) window, which the
+    saved-report cache uses to match a same-day report. The --discover handoff
+    caps the same quantity at ``discovery_handoff.MAX_LOOKBACK_DAYS``; the
+    research path used the raw int, where a negative value inverts the window
+    (from_date after to_date, so every dated item is filtered out) and a huge
+    value overflows ``timedelta`` with an unhandled OverflowError traceback.
+    """
+    try:
+        days = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer number of days, got {value!r}"
+        ) from exc
+    if not 0 <= days <= discovery_handoff.MAX_LOOKBACK_DAYS:
+        try:
+            dates.get_date_range(days)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        raise argparse.ArgumentTypeError(
+            f"expected 0-{discovery_handoff.MAX_LOOKBACK_DAYS} days, got {days}"
+        )
+    return days
+
 
 def resolve_requested_sources(args_search: str | None, config: dict) -> list[str] | None:
     """Resolve the requested source set: explicit --search wins, then the
@@ -272,14 +309,9 @@ def activate_telegram_for_explicit_sources(
 
 
 def slugify(value: str, max_length: int = 180) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    if len(slug) > max_length:
-        # Filenames built from long topics can exceed the OS 255-byte limit
-        # (macOS errno 63). Truncate and append a hash of the full value so
-        # distinct long topics still get distinct, deterministic names.
-        digest = hashlib.sha1(slug.encode("utf-8")).hexdigest()[:10]
-        slug = f"{slug[:max_length].rstrip('-')}-{digest}"
-    return slug or "last30days"
+    from lib import library
+
+    return library.filename_slug(library.slugify(value), max_length)
 
 
 def sanitize_suffix(suffix: str) -> str:
@@ -335,6 +367,8 @@ def save_output(
     render_fn: Callable[[Path], str] | None = None,
 ) -> Path:
     from datetime import datetime
+    if save_dir is None or str(save_dir) == "" or pipeline.is_blank_save_dir(save_dir):
+        raise ValueError("save_output requires a non-empty save_dir")
     path = Path(save_dir).expanduser().resolve()
     slug = slugify(topic_override or report.topic)
     extension = "json" if emit == "json" else "html" if emit == "html" else "md"
@@ -347,11 +381,6 @@ def save_output(
     candidates.append(path / f"{slug}-{raw_label}{suffix_part}-{date_str}.{extension}")
     for i in range(1, 100):
         candidates.append(path / f"{slug}-{raw_label}{suffix_part}-{date_str}-{i}.{extension}")
-    # Markdown saves keep the complete debug artifact. JSON and HTML preserve
-    # their requested wire format so file extensions match their content.
-    # When render_fn is supplied, content is produced after O_EXCL allocates
-    # the candidate. This lets the footer cite the file actually written
-    # without racing a separate filesystem probe.
     if render_fn is None:
         if rendered_content is not None:
             static_content = rendered_content
@@ -381,8 +410,6 @@ def save_output(
                 content = render_fn(candidate) if render_fn is not None else static_content
                 f.write(content.encode("utf-8"))
         except BaseException:
-            # Deferred rendering happens after the candidate is reserved. Do
-            # not leave an empty or partial report if rendering or writing fails.
             try:
                 candidate.unlink(missing_ok=True)
             except OSError:
@@ -394,19 +421,13 @@ def save_output(
 
                 save_root = candidate.parent.resolve()
                 db_path = library_index.saved_report_index_path(save_root)
-                # A scoped save must sync a per-directory index with the
-                # same paths scoped search uses; syncing the shared DB
-                # from one scope's scan would prune other scopes' rows.
-                if db_path == library_index.DEFAULT_LIBRARY_DB:
+                if not _is_scoped_save_dir(save_root):
                     library_index.sync_library(save_root)
                 else:
                     library_index.sync_library(save_root, save_root / "briefings", db_path=db_path)
             except (library_index.LibrarySearchUnavailable, OSError, sqlite3.DatabaseError):
-                # Saving research must not depend on the optional local index;
-                # `library search` reports a clear capability error on demand.
                 pass
         return candidate
-    # Fallback: all 101 candidates existed (extremely unlikely).
     raise RuntimeError(
         f"save_output: could not find a unique filename after 101 attempts in {path}"
     )
@@ -420,17 +441,32 @@ def save_rendered_output(
 ) -> Path:
     out_path = Path(output_file).expanduser().resolve()
     _ensure_output_directory(out_path.parent, private=private)
-    if private and out_path.exists():
-        out_path.chmod(0o600)
-    fd = os.open(
-        out_path,
-        os.O_CREAT | os.O_TRUNC | os.O_WRONLY,
-        0o600 if private else 0o644,
-    )
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(rendered_content)
-    if private:
-        out_path.chmod(0o600)
+    try:
+        original = out_path.stat()
+    except FileNotFoundError:
+        original = None
+    if original is not None:
+        if not stat.S_ISREG(original.st_mode):
+            with os.fdopen(os.open(out_path, os.O_WRONLY), "w", encoding="utf-8") as handle:
+                handle.write(rendered_content)
+            return out_path
+        # Rename checks directory permissions, so check write access without truncating.
+        os.close(os.open(out_path, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)))
+
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".report-") as staging_dir:
+        target = Path(staging_dir) / "output"
+        fd = os.open(
+            target,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600 if private else 0o644,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if private:
+                target.chmod(0o600)
+            handle.write(rendered_content)
+        if original is not None and not private:
+            preserve_report_access(out_path, target, original)
+        replace_staged_file(target, out_path)
     return out_path
 
 
@@ -618,12 +654,23 @@ def read_synthesis_file(path: str) -> str:
         raise SystemExit(2)
 
 
+def _validate_save_dir(save_dir: Path | str | None) -> int | None:
+    if pipeline.is_blank_save_dir(save_dir):
+        sys.stderr.write(
+            "[last30days] --save-dir / LAST30DAYS_MEMORY_DIR cannot be whitespace-only.\n"
+        )
+        return 2
+    return None
+
+
+def _is_scoped_save_dir(save_dir: Path | str | None) -> bool:
+    """True when ``save_dir`` is set and resolves to a dir other than DEFAULT_MEMORY_DIR."""
+    return pipeline.is_scoped_save_dir(save_dir)
+
+
 def _scoped_store_db(args: argparse.Namespace) -> Path | None:
     """Scoped runs write findings inside the save dir, matching scoped reads."""
-    save_dir = getattr(args, "save_dir", None)
-    if save_dir:
-        return Path(save_dir).expanduser().resolve() / "research.db"
-    return None
+    return pipeline.scoped_store_db_path(getattr(args, "save_dir", None))
 
 
 def _research_store_enabled(args: argparse.Namespace, config: dict[str, object]) -> bool:
@@ -643,7 +690,7 @@ def _add_preflight_library_writes(
     if context_db is not None:
         write = {"kind": "library_index_on_save" if on_save else "library_index", "path": str(context_db)}
         (conditional if on_save else local).append(write)
-    if save_dir and args.emit != "html":
+    if save_dir and not pipeline.is_blank_save_dir(save_dir) and args.emit != "html":
         markdown_db = library_index.saved_report_index_path(Path(save_dir).expanduser().resolve())
         if markdown_db != context_db:
             conditional.append({"kind": "library_index_on_markdown_save", "path": str(markdown_db)})
@@ -665,6 +712,13 @@ def _add_preflight_research_writes(
         and (args.perplexity_search_type is None or not config.get("PERPLEXITY_API_KEY"))
     ):
         return
+    if not args.mock and not args.record_fixtures and not args.cached_report:
+        from lib import rust_accel
+        if rust_accel.would_auto_install_on_run():
+            preflight["conditional_writes"].append({
+                "kind": "native_core_on_first_run",
+                "path": str(rust_accel.install_bin_path()),
+            })
     mcp_preflight = args.preflight_engine_cache_dir is not None
     research_writes = preflight["conditional_writes" if mcp_preflight else "local_writes"]
     kind_suffix = "_on_save" if mcp_preflight else ""
@@ -819,7 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help=(
             "Leg 2 of the discovery protocol: resume from the nominations "
-            "bundle, applying the host judgments file at PATH. Requires "
+            "bundle, applying host judgments from PATH or - for stdin. Requires "
             "--discover"
         ),
     )
@@ -836,7 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--angles",
         metavar="PATH",
         help=(
-            "Optional host angles file for --discover --finalize (omitting it "
+            "Host angles from PATH or - for stdin for --discover --finalize (omitting it "
             "ships the brief without angle lines)"
         ),
     )
@@ -984,7 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
             "single-topic runs only."
         ),
     )
-    parser.add_argument("--web-backend", default="auto",
+    parser.add_argument("--web-backend", default=None,
                         choices=["auto", "brave", "exa", "serper", "parallel", "parallel-mcp", "keyless", "none"],
                         help="Web search backend (default: auto; parallel-mcp explicitly opts into the "
                              "anonymous hosted MCP; keyless forces the zero-key floor)")
@@ -994,7 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Use at most one Perplexity Deep Research run. Direct PERPLEXITY_API_KEY uses the Agent API background path; OPENROUTER_API_KEY keeps the synchronous Sonar fallback; cannot be combined with competitor or vs-mode.")
     parser.add_argument("--hiring-signals", action="store_true",
                         help="Analyze public jobs/careers postings as evidence-backed company focus signals.")
-    parser.add_argument("--plan", help="JSON query plan (skips internal LLM planner). Can be a JSON string, a file path, or - for stdin.")
+    parser.add_argument("--plan", help="JSON query plan as a string, file, or - for stdin. When multiple inputs use -, send one object with the corresponding plan, reddit_threads and/or shortform_urls fields.")
     parser.add_argument("--save-suffix", help="Suffix for saved output filename (e.g., 'gemini' → kanye-west-raw-gemini.md)")
     parser.add_argument("--subreddits", help="Comma-separated broad/category subreddit names to search (e.g., SaaS,Entrepreneur)")
     parser.add_argument("--dedicated-subreddits", help="Comma-separated entity-home subreddit names (e.g., Kanye,WestSubEver). Pulled in full (top+hot+new) and exempt from the relevance floor since the whole sub is the topic.")
@@ -1002,13 +1056,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tiktok-hashtags", help="Comma-separated TikTok hashtags without # (e.g., tella,screenrecording)")
     parser.add_argument("--tiktok-creators", help="Comma-separated TikTok creator handles (e.g., TellaHQ,taborplace)")
     parser.add_argument("--ig-creators", help="Comma-separated Instagram creator handles (e.g., tella.tv,laborstories)")
+    parser.add_argument("--podcast-channels", help="Comma-separated YouTube podcast @handles or UC channel IDs for targeted episode inspection (max 3, single-topic runs only)")
+    parser.add_argument(
+        "--ig-creator-feed", action="store_true", default=None,
+        help="Research one feed page per named --ig-creators account, including photos, carousels and videos",
+    )
     parser.add_argument(
         "--days",
         "--lookback-days",
         dest="lookback_days",
-        type=int,
+        type=parse_lookback_days_arg,
         default=None,
-        help="Number of days to look back for research (default: 30, watchlist uses 90)",
+        help=(
+            "Number of days to look back for research, 0-3650 "
+            "(default: 30, watchlist uses 90)"
+        ),
     )
     parser.add_argument(
         "--as-of",
@@ -1056,17 +1118,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--employer",
         metavar="NAME[:DOMAIN]",
         help=(
-            "Person run: the person's current employer, as \"Name\" or \"Name:domain\" "
-            "(e.g., \"Northwind Freight:northwind.example\"). Its name and domain become "
-            "identity anchors. Not --company, which researches a company the person leads."
+            "Person run: the person's current or most recent employer, as \"Name\" or "
+            "\"Name:domain\" (e.g., \"Northwind Freight:northwind.example\"). Its name and "
+            "domain become identity anchors; a past employer still finds the person when "
+            "that role ended within the last 24 months. Not --company, which researches a "
+            "company the person leads."
         ),
     )
     parser.add_argument(
         "--linkedin",
         metavar="URL",
         help=(
-            "Person run: the person's LinkedIn profile URL "
+            "Person run: the person's LinkedIn profile URL as the user gave it "
             "(https://www.linkedin.com/in/<name>), trusted as an identity anchor."
+        ),
+    )
+    parser.add_argument(
+        "--linkedin-candidate",
+        dest="linkedin_candidate",
+        metavar="URL",
+        help=(
+            "Person run: a LinkedIn profile URL you found by search, not one the user gave. "
+            "Read only when LinkedIn is opted in, and confirmed only when its name matches "
+            "the topic and a role matches --employer or the work email. Cannot be combined "
+            "with --linkedin."
+        ),
+    )
+    parser.add_argument(
+        "--person",
+        action="store_true",
+        help=(
+            "Person run: the topic is a person's name. With no other person flag, the "
+            "engine looks the name up on LinkedIn when LinkedIn is opted in; a single "
+            "exact-name match is reported as not verified, matched on name only. A "
+            "profile found by search whose current role is at a --company name is confirmed."
         ),
     )
     parser.add_argument(
@@ -1093,9 +1178,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Defaults to the topic. Supply it whenever the topic is not the product: "
             "a person topic searches their company's product line "
             "(--amazon-query='June Oven'), and a brand searches brand-plus-category "
-            "(--amazon-query='Weber grill', not 'Weber' -- a bare brand keyword lands "
+            "(--amazon-query='Weber grill', not 'Weber'; a bare brand keyword lands "
             "on an ad-heavy page that can miss the brand's own bestsellers). "
-            "Requires the brightdata CLI on PATH and logged in."
+            "On amazon.com it runs on TREG_API_KEY when that key is set, else on the "
+            "brightdata CLI (on PATH and logged in); other storefronts need brightdata."
         ),
     )
     parser.add_argument(
@@ -1150,7 +1236,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "JSON mapping of per-entity Step 0.55 targeting for competitor / vs-mode "
             "sub-runs. Schema: {entity_name: {x_handle?, x_related?, subreddits?, "
-            "github_user?, github_repos?, context?}}. Accepts inline JSON or a file "
+            "github_user?, github_repos?, context?, amazon_query?}}. Accepts inline JSON or a file "
             "path. Implies --competitors. Preferred over --competitors-list when the "
             "hosting model has already resolved per-entity handles and subs."
         ),
@@ -1190,7 +1276,7 @@ def parse_competitors_plan(raw: str | None) -> dict[str, dict]:
     known_fields = {
         "x_handle", "x_related", "subreddits",
         "github_user", "github_repos", "trustpilot_domain", "context",
-        "x_posts", "polymarket_hints",
+        "x_posts", "polymarket_hints", "amazon_query",
     }
     normalized: dict[str, dict] = {}
     for entity, entry in parsed.items():
@@ -1210,6 +1296,16 @@ def parse_competitors_plan(raw: str | None) -> dict[str, dict]:
             **{k: v for k, v in entry.items() if k in known_fields},
             "_name": entity.strip(),
         }
+        if "amazon_query" in entry:
+            query = entry["amazon_query"]
+            if isinstance(query, str) and query.strip():
+                normalized[entity.strip().lower()]["amazon_query"] = query.strip()
+            else:
+                sys.stderr.write(
+                    f"[CompetitorsPlan] Entry for {entity!r}: amazon_query must be "
+                    f"a non-empty string; ignoring.\n"
+                )
+                normalized[entity.strip().lower()].pop("amazon_query", None)
         if "polymarket_hints" in entry:
             from lib import planner as _plan_validator
             try:
@@ -1267,8 +1363,6 @@ def subrun_kwargs_for(
     trustpilot_domain = _choose("trustpilot_domain", "trustpilot_domain")
     if isinstance(trustpilot_domain, str):
         trustpilot_domain = trustpilot_domain.strip() or None
-    # Provenance: a plan-supplied domain is user-set (verbatim-final); one that
-    # only came from auto_resolve is a hint that retries via search on a miss.
     trustpilot_domain_is_hint = bool(
         trustpilot_domain and not plan_entry.get("trustpilot_domain")
     )
@@ -1292,8 +1386,6 @@ COMPETITORS_MAX = competitors_mod.COMPETITORS_MAX
 COMPETITORS_DEFAULT = competitors_mod.COMPETITORS_DEFAULT
 
 
-# The lanes that use the resolved company. With every one of them in
-# EXCLUDE_SOURCES nothing reads the answer, so the topic is not sent.
 _COMPANY_LANES = frozenset({yahoo_finance.SOURCE, "jobs", patents.SOURCE})
 
 
@@ -1374,7 +1466,6 @@ def _company_for_patents(company: dict, host_names: list[str]) -> dict:
     return {"company": host_names[0]} if host_names else {}
 
 
-# ``--company`` takes as many names as ``--ticker`` takes pairs.
 MAX_HOST_COMPANIES = yahoo_finance.MAX_HOST_TICKERS
 
 
@@ -1523,9 +1614,6 @@ def _company_for_jobs(
             official_site.strip() and not company.get("company_site")
             and yahoo_finance._same_company_name(topic, str(company["company"]))
         ):
-            # A company named with no site (the Yahoo fallback after a
-            # failed Wikidata lookup) is the topic itself, so the site the
-            # run knows is its site.
             return {**company, "topic_site": official_site.strip()}
         return company
     found = dict(company)
@@ -1553,7 +1641,6 @@ def _company_for_jobs(
         found["host_companies"] = names
         sites = {name: site for name, site in (host_sites or {}).items() if name in names}
         if sites:
-            # The confirmed official site of a company the host named.
             found["host_company_sites"] = sites
     return found if found != dict(company) else company
 
@@ -1598,8 +1685,6 @@ def apply_vs_competitor_routing(
     if comp_explicit:
         return topic, True, len(comp_explicit), list(comp_explicit)
 
-    # Preserve discover-N semantics: numeric flag without plan/list must not
-    # rewrite a vs-string into named peers.
     if competitors_flag is not None and not comp_plan:
         return topic, True, comp_count, []
 
@@ -1691,7 +1776,6 @@ def resolve_competitors_args(args: argparse.Namespace) -> tuple[bool, int, list[
             count = COMPETITORS_MAX
         return True, count, []
 
-    # plan_present alone: enable; peers filled by apply_vs_competitor_routing.
     return True, 0, []
 
 
@@ -1700,13 +1784,6 @@ def _missing_sources_for_promo(diag: dict[str, object]) -> str | None:
     missing = []
     if "reddit" not in available:
         missing.append("reddit")
-    # X is optional. A successful run without X must reach the research output
-    # without an authentication or browser-cookie promo in front of it.
-    # The web promo nudges toward a paid backend for higher-quality web search.
-    # Grounding is now available keyless on non-native hosts, so key the promo on
-    # the absence of a *paid* backend, not on grounding availability. Suppress it
-    # entirely on native-search hosts, where the model's own search is better and
-    # setting a paid engine key would be the wrong advice.
     if not diag.get("native_web_backend") and not diag.get("native_search"):
         missing.append("web")
     if not missing:
@@ -1745,9 +1822,6 @@ def _show_runtime_ui(
     display_sources = list(
         dict.fromkeys(
             [
-                # Subquery sources, not source_weights: the sanitizer weights
-                # every eligible source, so weights alone would print
-                # "Digg: 0 clusters" for a source that was never searched.
                 *(
                     source
                     for subquery in report.query_plan.subqueries
@@ -1764,17 +1838,10 @@ def _show_runtime_ui(
         display_sources=display_sources,
     )
     promo = _missing_sources_for_promo(diag)
-    # The `web` promo nudges users to set BRAVE_API_KEY / SERPER_API_KEY, which
-    # is wrong advice when a hosting reasoning model (Claude Code, Codex,
-    # Hermes, Gemini) is driving — those already have WebSearch and can
-    # pre-resolve Step 0.55 themselves. Suppress the web promo when a hosting
-    # model signal is present (--plan or --competitors-plan was passed).
     if promo:
         if suppress_web_promo and promo == "web":
             return
         if suppress_web_promo and promo == "both":
-            # "both" means reddit + web both missing; still nudge reddit but
-            # skip the web line. show_promo has a per-source variant.
             progress.show_promo("reddit", diag=diag)
             return
         progress.show_promo(promo, diag=diag)
@@ -1845,7 +1912,6 @@ def _write_last_run(
     research_options: dict[str, object] | None = None,
     expected_cache_fingerprint: bytes | None = None,
 ) -> bool:
-    # The stored digest binds research replay to the host evidence it used.
     try:
         if env.CONFIG_DIR is None:
             return False
@@ -1897,8 +1963,6 @@ def _write_last_run(
         sys.stderr.write(f"[last30days] Follow-up cache ID: {run_id}\n")
         return True
     except Exception as exc:
-        # Never fatal, but never silent either (#787's lesson): callers that
-        # promise cache state (drill chaining) branch on the return value.
         sys.stderr.write(f"[last30days] warning: could not write run cache: {exc}\n")
         return False
 
@@ -1927,8 +1991,6 @@ def _load_last_report_cache(
             return None
         if run_id is not None and payload.get("run_id") != run_id:
             return None
-        # Explicit follow-ups consume the saved snapshot without needing its
-        # original envelope files. Research replay still matches their digest.
         cached_digest = payload.get("x_envelope_sha256") or None
         if cached_digest is not None and not isinstance(cached_digest, str):
             return None
@@ -1981,20 +2043,21 @@ def _cache_research_options(
         "search", "quick", "deep", "mock", "web_backend", "perplexity_search_type",
         "hiring_signals", "x_handle", "x_related", "official_site", "no_x_handle",
         "subreddits", "dedicated_subreddits", "devto_tags", "tiktok_hashtags",
-        "tiktok_creators", "ig_creators", "max_results", "max_per_source",
+        "tiktok_creators", "ig_creators", "ig_creator_feed", "podcast_channels",
+        "max_results", "max_per_source",
         "max_source_fetches", "auto_resolve", "github_user", "github_repo", "ticker",
         "company", "jobs_board",
         "trustpilot_domain", "amazon_query", "meta_ads_page", "telegram_sources",
         "competitors", "competitors_list", "polymarket_keywords", "corpus_all_time", "drill",
-        "employer", "linkedin",
+        "employer", "linkedin", "linkedin_candidate", "person",
     )
     options = {
         name: getattr(args, name, None) for name in names
         if not supplied_only or name in getattr(args, "_explicit_options", ())
     }
+    if "web_backend" in options:
+        options["web_backend"] = env.web_backend(config or {}, options["web_backend"])
     if not supplied_only or "email" in getattr(args, "_explicit_options", ()):
-        # The person anchor counts toward the cache match, but the address is
-        # stored only as a hash.
         email = (getattr(args, "email", None) or "").strip().lower()
         options["email_sha256"] = hashlib.sha256(email.encode("utf-8")).hexdigest() if email else None
     if not supplied_only or "corpus" in getattr(args, "_explicit_options", ()):
@@ -2045,6 +2108,8 @@ def _cache_research_options(
                     relevant_config[key] = True
             elif key in research_keys or key.startswith("LAST30DAYS_") or key.endswith(("_BASE_URL", "_MODEL_PIN")):
                 relevant_config[key] = value
+        if env.x_api_opt_in():
+            relevant_config[env.X_API_OPT_IN_VAR] = True
         options["config_sha256"] = hashlib.sha256(
             json.dumps(relevant_config, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -2102,8 +2167,6 @@ def _verify_report_set(
     for current_report in reports:
         freshness.verify_report(current_report, allow_network=allow_network)
     if not any(current_report.freshness_verdicts for current_report in reports):
-        # An empty verdict list is a legitimate outcome, but a silent one has
-        # already misled operators once; say why there is nothing to show.
         sys.stderr.write(
             "[last30days] Freshness verification found no re-checkable claims"
             " in this report; the verdict list is empty.\n"
@@ -2130,20 +2193,58 @@ def _load_followup_report(
     return cached
 
 
+def _validate_publish_html(args: argparse.Namespace) -> int | None:
+    if args.publish_html and args.emit != "html":
+        sys.stderr.write("[last30days] --publish-html requires --emit=html\n")
+        return 2
+    return None
+
+
+def _validate_comparison_emit(args: argparse.Namespace, *, is_comparison: bool) -> int | None:
+    if is_comparison and args.emit == "brief":
+        sys.stderr.write(
+            "[last30days] --emit=brief is not supported for comparison or competitor runs; "
+            "use --emit=compact, md, context, json, or html.\n"
+        )
+        return 2
+    return None
+
+
+def _resolve_synthesis_md(args: argparse.Namespace) -> str | None:
+    if not args.synthesis_file:
+        return None
+    if args.emit == "html":
+        return read_synthesis_file(args.synthesis_file)
+    sys.stderr.write(
+        "[last30days] Warning: --synthesis-file is only used with --emit=html; ignoring.\n"
+    )
+    return None
+
+
 def _run_cached_freshness(
     args: argparse.Namespace,
     config: dict[str, object],
 ) -> int:
+    publish_exit = _validate_publish_html(args)
+    if publish_exit is not None:
+        return publish_exit
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
+    synthesis_md = _resolve_synthesis_md(args)
     cached = _load_followup_report(args, config)
     if cached is None:
         return 2
     report, entity_reports, cache_path = cached.report, cached.entity_reports, cached.path
+    comp_emit_exit = _validate_comparison_emit(args, is_comparison=bool(entity_reports))
+    if comp_emit_exit is not None:
+        return comp_emit_exit
     _verify_report_set(report, entity_reports, allow_network=not args.mock)
     if _update_cached_freshness(cached):
         sys.stderr.write(f"[last30days] Updated freshness verdicts in {cache_path}\n")
     else:
         sys.stderr.write("[last30days] warning: freshness cache update failed\n")
-    return _render_save_and_print(args, report, entity_reports, None, config)
+    return _render_save_and_print(args, report, entity_reports, synthesis_md, config)
 
 
 def _drill_config(config: dict[str, object], sources: list[str]) -> dict[str, object]:
@@ -2213,9 +2314,6 @@ def _run_drill(
     resolved = report.artifacts.get("resolved") or {}
     try:
         drill_report = pipeline.run(
-            # Keep source gating anchored to the cached entity (for example,
-            # StockTwits needs the original cashtag/finance context). The
-            # external drill plan below remains cluster-focused.
             topic=report.topic,
             config=drill_config,
             depth="deep",
@@ -2248,6 +2346,7 @@ def _run_drill(
                 [value.strip().lstrip("@") for value in args.ig_creators.split(",") if value.strip()]
                 if args.ig_creators else None
             ),
+            ig_creator_feed=bool(args.ig_creator_feed),
             lookback_days=lookback_days,
             as_of_date=as_of_date,
             github_user=(
@@ -2305,15 +2404,7 @@ def _run_drill(
             f"{counts['updated']} updated findings\n"
         )
 
-    synthesis_md = None
-    if args.synthesis_file:
-        if args.emit == "html":
-            synthesis_md = read_synthesis_file(args.synthesis_file)
-        else:
-            sys.stderr.write(
-                "[last30days] Warning: --synthesis-file is only used with "
-                "--emit=html; ignoring.\n"
-            )
+    synthesis_md = _resolve_synthesis_md(args)
     return _render_save_and_print(args, merged, None, synthesis_md, config)
 
 
@@ -2404,24 +2495,12 @@ def _annotate_and_record_discovery_queue(
     annotated: list[schema.DiscoveryTopic] = []
     with store.scoped_db(_scoped_store_db(args)):
         store.init_db()
-        # Phase 1: match EVERY topic before recording ANY. Interleaving
-        # match+record in one loop lets topic N fuzzy-match a same-anchor
-        # sibling row this very run recorded seconds earlier, falsely
-        # annotating a first-ever topic as "surfaced 2nd time".
-        # A row stamped by THIS run identity is this run's own earlier
-        # attempt (finalize retry), not prior state: reconstruct the pre-run
-        # state (count minus this run's own surfacing, covered state kept)
-        # so retries render identically for topics WITH history too.
         priors = [
             _pre_run_prior_state(prior, run_ref)
             for prior in (
                 store.match_discovery_topic(topic.name) for topic in report.topics
             )
         ]
-        # Phase 2: record this run's surfacings. A topic whose (possibly
-        # fuzzy) prior row is covered inherits that covered state, so a
-        # user's covered mark survives judge naming drift instead of
-        # silently forking into a fresh uncovered row.
         for topic, prior in zip(report.topics, priors):
             inherit_covered_at = None
             if prior and prior["status"] == "covered":
@@ -2483,7 +2562,7 @@ def _emit_and_save_discovery_report(
     if args.output:
         output_path = save_rendered_output(rendered, args.output)
         sys.stderr.write(f"[last30days] Saved output to {output_path}\n")
-    if args.save_dir:
+    if args.save_dir and not pipeline.is_blank_save_dir(args.save_dir):
         save_path = _save_discovery_output(
             rendered,
             domain=domain or "trending",
@@ -2554,6 +2633,9 @@ def _run_queue_list(args: argparse.Namespace, config: dict[str, object]) -> int:
     """List uncovered surfaced topics from the persistent discovery queue."""
     import store
 
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
     db_path = _scoped_store_db(args)
     if not Path(db_path or store.DB_PATH).exists():
         print("Discovery queue is empty - no discovery run has recorded topics yet.")
@@ -2561,9 +2643,6 @@ def _run_queue_list(args: argparse.Namespace, config: dict[str, object]) -> int:
     with store.scoped_db(db_path):
         rows = store.list_discovery_queue(status="surfaced")
         if not rows:
-            # An existing db with zero queue rows (e.g. created via --store)
-            # means no discovery run has recorded anything - only claim
-            # "every topic is covered" when covered rows actually exist.
             if store.list_discovery_queue():
                 print("Discovery queue is empty - every surfaced topic is marked covered.")
             else:
@@ -2611,6 +2690,9 @@ def _run_queue_cover(
             'queue cover "<topic name>".\n'
         )
         return 2
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
     db_path = _scoped_store_db(args)
     if not Path(db_path or store.DB_PATH).exists():
         sys.stderr.write(
@@ -2680,10 +2762,6 @@ def _discover_domain(args: argparse.Namespace) -> str:
 
 def _run_discover(args: argparse.Namespace, config: dict[str, object]) -> int:
     domain = _discover_domain(args)
-    # Empty domain = global trending: sweep every river feed's hot list with no
-    # keyword gate. The confidence floor is what keeps junk out, not a keyword.
-    # (--as-of and HTML rejection live in _main's shared --discover dispatch,
-    # so every leg - one-shot or protocol - applies the same guards.)
     if args.synthesis_file:
         sys.stderr.write("[last30days] Warning: --synthesis-file is not used by discovery mode.\n")
 
@@ -2701,7 +2779,7 @@ def _run_discover(args: argparse.Namespace, config: dict[str, object]) -> int:
             requested_sources=requested_sources,
             mock=args.mock,
             subreddits=subreddits,
-            lookback_days=args.lookback_days or 30,
+            lookback_days=_research_lookback_days(args.lookback_days),
             as_of_date=args.as_of_date,
             enrich=not args.discover_shallow,
             enrich_requested_sources=enrich_requested_sources,
@@ -2710,10 +2788,6 @@ def _run_discover(args: argparse.Namespace, config: dict[str, object]) -> int:
         sys.stderr.write(f"[last30days] {exc}\n")
         return 2
 
-    # Persistent topic queue: annotate this report from prior surfacings, then
-    # record this run's surfacings - BEFORE rendering/export so the Pipeline
-    # line and the JSON queue fields see the annotations. Mock runs stay 100%
-    # side-effect-free.
     if not args.mock:
         report = _record_discovery_queue_safely(report, args, config)
 
@@ -2747,7 +2821,8 @@ def _run_discover_nominate(args: argparse.Namespace, config: dict[str, object]) 
     if boundary is None:
         return 2
     requested_sources, enrich_requested_sources = boundary
-    lookback_days = args.lookback_days or 30
+    lookback_days = _research_lookback_days(args.lookback_days)
+    discovery_handoff.validate_lookback_days(lookback_days)
     try:
         result = pipeline.run_discover_nominate(
             domain=domain,
@@ -2771,9 +2846,6 @@ def _run_discover_nominate(args: argparse.Namespace, config: dict[str, object]) 
         discovery_handoff.PoolEntry(
             nomination=nomination,
             cluster_id=cluster_id,
-            # No provider runs on this leg, so the nomination's name and junk
-            # flag ARE the topic_shape heuristics - stored on the row as
-            # leg 2's fallback for anything the host leaves unjudged.
             heuristic_name=nomination.name,
             heuristic_junk=nomination.junk_shape,
         )
@@ -2788,30 +2860,22 @@ def _run_discover_nominate(args: argparse.Namespace, config: dict[str, object]) 
         lookback_days=lookback_days,
         enrichment_source_boundary=enrich_requested_sources,
         requested_sources=requested_sources,
-        # The sweep's finalized per-source outcomes ride the bundle so legs
-        # 2-3 report degraded coverage instead of silently reading clean; the
-        # mock stamp keeps mock-born and real state from cross-finalizing.
         source_status=result.source_status,
         warnings=result.warnings,
         mock=args.mock,
-        # Same resolution as _discover_handoff_state_dir: save dir when
-        # given, else the config dir.
         save_dir=getattr(args, "save_dir", None),
         config_dir=env.CONFIG_DIR,
     )
-    # A fresh bundle starts a NEW protocol round: a pending report left by a
-    # prior round is cross-round state a bare --finalize could silently
-    # consume - delete it (missing file is a no-op).
     state_dir = _discover_handoff_state_dir(args)
     if state_dir is not None:
         discovery_handoff.pending_report_path(state_dir).unlink(missing_ok=True)
     print(discovery_handoff.build_host_digest(bundle))
     print(
-        "\nJudgments file schema (leg 2): "
+        "\nJudgments JSON (leg 2): "
         f'{{"bundle_id": "{bundle.bundle_id}", "judgments": '
         '[{"id": "n1", "name": "<short topic name>", "junk": false, '
         '"worthiness": 0-100}, ...]}. '
-        "Then resume with: --discover --judgments <path>."
+        "Then resume with: --discover --judgments - (stdin) or supply a path."
     )
     return _discovery_strict_exit_code(result.source_status, config)
 
@@ -2847,10 +2911,6 @@ def _run_discover_resume(args: argparse.Namespace, config: dict[str, object]) ->
     report = result.report
 
     if not report.topics:
-        # Nothing cleared the floor: the honest brief ends the protocol here.
-        # This round wrote no pending file, so a stale one from an earlier
-        # round must not survive to feed a bare --finalize (missing file is
-        # a no-op).
         state_dir = _discover_handoff_state_dir(args)
         if state_dir is not None:
             discovery_handoff.pending_report_path(state_dir).unlink(missing_ok=True)
@@ -2859,8 +2919,6 @@ def _run_discover_resume(args: argparse.Namespace, config: dict[str, object]) ->
 
     state_dir = _discover_handoff_state_dir(args)
     if state_dir is None:
-        # Unreachable in practice - reading the bundle above required one of
-        # these locations - but kept as a loud contract error, not an assert.
         raise discovery_handoff.HandoffContractError(
             "No handoff location available to write the pending report: "
             "pass --save-dir or configure ~/.config/last30days/."
@@ -2870,27 +2928,16 @@ def _run_discover_resume(args: argparse.Namespace, config: dict[str, object]) ->
         "kind": schema.DISCOVERY_PENDING_KIND,
         "schema_version": schema.DISCOVERY_PENDING_SCHEMA_VERSION,
         "bundle_id": bundle.bundle_id,
-        # Fresh TTL clock: leg 3 measures staleness from THIS resume run,
-        # not from the leg-1 sweep.
         "generated_at": report.generated_at,
-        # Same run_ref format the queue records (leg 3 replays it verbatim).
         "run_ref": f"discover:{report.domain or 'trending'}:{report.generated_at}",
-        # Leg-2 provenance: leg 3 refuses to finalize across the mock/real
-        # boundary in either direction.
         "mock": bool(args.mock),
-        # Full schema round-trip (the _write_last_run precedent): leg 3
-        # rebuilds the report from this dict instead of re-running anything.
         "report": schema.to_dict(report),
         "angle_inputs": result.angle_inputs,
     }
-    # ONE post-loop write from the main thread; enrichment workers are daemon
-    # threads and never touch disk.
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         pending_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     except OSError as exc:
-        # A locked/read-only/full disk is the protocol's clean exit-2 path,
-        # never a traceback (same contract as the bundle write).
         raise discovery_handoff.HandoffContractError(
             f"Could not write pending discovery report {pending_path}: {exc}"
         ) from exc
@@ -2904,12 +2951,12 @@ def _run_discover_resume(args: argparse.Namespace, config: dict[str, object]) ->
     print("\nAngle inputs by nomination id:")
     print(json.dumps(result.angle_inputs, indent=2))
     print(
-        "\nWrite the angles file (leg 3): "
+        "\nSend angles as JSON (leg 3): "
         f'{{"bundle_id": "{bundle.bundle_id}", "angles": '
         '[{"id": "n1", "podcast": "<one-sentence hook>", '
         '"x_article": "<one-sentence hook>"}, ...]} - one row per topic id '
         "above.\n"
-        "Then finalize with: --discover --finalize --angles <path>."
+        "Then finalize with: --discover --finalize --angles - (stdin) or supply a path."
     )
     return _discovery_strict_exit_code(report.source_status, config)
 
@@ -2945,9 +2992,6 @@ def _run_discover_finalize(args: argparse.Namespace, config: dict[str, object]) 
     try:
         report = schema.discovery_report_from_dict(pending.report)
     except (KeyError, TypeError, ValueError) as exc:
-        # The envelope validated but the report body is structurally
-        # incomplete: a contract failure with the resume remedy, never a
-        # traceback out of the finalize leg.
         raise discovery_handoff.HandoffContractError(
             f"Pending discovery report {pending.path} carries a malformed "
             f"report body ({type(exc).__name__}: {exc}). "
@@ -2955,9 +2999,6 @@ def _run_discover_finalize(args: argparse.Namespace, config: dict[str, object]) 
         ) from exc
 
     if angles:
-        # Host angles are keyed by nomination id; the pending report's
-        # angle_inputs mapping carries each surviving id's applied topic
-        # name, which is how angles land on the right DiscoveryTopic.
         angles_by_name = {
             name: host
             for nomination_id, host in angles.items()
@@ -2974,9 +3015,6 @@ def _run_discover_finalize(args: argparse.Namespace, config: dict[str, object]) 
             for topic in report.topics
         ])
 
-    # Persistent topic queue: the protocol's ONE queue write happens here,
-    # under the leg-2 run identity (pending.run_ref) so finalize retries are
-    # idempotent. Mock runs stay 100% side-effect-free.
     if not args.mock:
         report = _record_discovery_queue_safely(
             report, args, config, run_ref=pending.run_ref or None,
@@ -2995,8 +3033,6 @@ def _run_discover_protocol_leg(
     try:
         if args.nominate_only:
             return _run_discover_nominate(args, config)
-        # --judgments dispatch keys on flag presence (is not None), matching
-        # the --discover convention: never on the path string's truthiness.
         if args.judgments is not None:
             return _run_discover_resume(args, config)
         return _run_discover_finalize(args, config)
@@ -3066,7 +3102,6 @@ def _audience_register_for_run(
     explicit = getattr(args, "register", None)
     configured = config.get("LAST30DAYS_REGISTER")
     name = explicit or (str(configured) if configured else "default")
-    # Preserve configs written by the pre-register ELI5 follow-up command.
     legacy_eli5 = str(config.get("ELI5_MODE") or "").strip().lower()
     if not explicit and not configured and legacy_eli5 in {"1", "true", "yes", "on"}:
         name = "eli5"
@@ -3080,6 +3115,15 @@ def _render_save_and_print(
     synthesis_md: str | None,
     config: dict[str, object],
 ) -> int:
+    publish_exit = _validate_publish_html(args)
+    if publish_exit is not None:
+        return publish_exit
+    comp_emit_exit = _validate_comparison_emit(args, is_comparison=bool(entity_reports))
+    if comp_emit_exit is not None:
+        return comp_emit_exit
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
     fun_level = str(config.get("FUN_LEVEL", "medium")).lower()
     try:
         audience = _audience_register_for_run(args, config, entity_reports)
@@ -3089,9 +3133,6 @@ def _render_save_and_print(
     if audience.name != "default":
         sys.stderr.write(f"[last30days] Audience register: {audience.name}\n")
         sys.stderr.flush()
-    # Comparison HTML is the one case where the saved file's title and content
-    # have to be overridden away from the leading entity's report. Compute the
-    # gate once so the footer-display and save-output paths can't disagree.
     is_comparison_html = bool(entity_reports) and args.emit == "html"
     footer_save_path = None
     if args.output:
@@ -3138,9 +3179,6 @@ def _render_save_and_print(
         sys.stderr.write(f"[last30days] Saved output to {output_path}\n")
         sys.stderr.flush()
     if args.save_dir:
-        # Save the main topic's raw file (single-entity or comparison main).
-        # Bind the render to the path save_output actually allocates so the
-        # saved report and stdout agree even when collision fallback is used.
         def _render_with_actual_path(actual_path: Path) -> str:
             nonlocal rendered
             display = compute_output_path_display(str(actual_path))
@@ -3163,14 +3201,7 @@ def _render_save_and_print(
                     json_profile=args.json_profile,
                     register=audience.name,
                 )
-            if args.emit not in {"json", "html"} and not entity_reports:
-                # Markdown saves keep the complete debug artifact (all clusters
-                # and per-source items), matching the render_fn-less path in
-                # save_output and the comparison peer saves. Saving the compact
-                # stdout render instead made most collected evidence
-                # unrecoverable from the raw file (#923). The stdout re-render
-                # above still runs so the visible footer cites the real path,
-                # and the saved artifact carries the same citation.
+            if args.emit not in {"json", "html"}:
                 return render.render_full(report, save_path=display)
             return rendered
 
@@ -3190,8 +3221,6 @@ def _render_save_and_print(
             publish_companion_paths.append(save_path)
         sys.stderr.write(f"[last30days] Saved output to {save_path}\n")
         comparison_peer_paths: list[Path] = []
-        # Competitor / vs-mode: also save a per-entity raw file for each peer.
-        # Matches historical vs-mode behavior (N passes -> N save files).
         if entity_reports and len(entity_reports) > 1:
             for label, entity_report in entity_reports[1:]:
                 peer_path = save_output(
@@ -3301,11 +3330,79 @@ def _propagate_config_to_environ(config: dict[str, object]) -> None:
             os.environ[key] = val
 
 
+_NON_AUTO_SETUP_FLAGS = frozenset({
+    "--openclaw",
+    "--github",
+    "--github-start",
+    "--github-poll",
+    "--device-auth",
+    "--reddit-session",
+    "--no-reddit-session",
+})
+
+_SETUP_NO_SECRET_STORE_FLAGS = frozenset({
+    "--github",
+    "--github-start",
+    "--github-poll",
+    "--device-auth",
+    "--reddit-session",
+    "--no-reddit-session",
+})
+
+
+def _setup_is_non_auto(extra_argv: list[str]) -> bool:
+    value_flag_present, remaining = _split_setup_value_flags(extra_argv)
+    if value_flag_present:
+        return True
+    install_target, uninstall_target, remaining = _split_hook_flags(remaining)
+    if install_target is not None or uninstall_target is not None:
+        return True
+    return any(flag in _NON_AUTO_SETUP_FLAGS for flag in remaining)
+
+
+def _setup_skips_secret_stores(extra_argv: list[str]) -> bool:
+    value_flag_present, remaining = _split_setup_value_flags(extra_argv)
+    if value_flag_present:
+        return True
+    install_target, uninstall_target, remaining = _split_hook_flags(remaining)
+    if install_target is not None or uninstall_target is not None:
+        return True
+    if "--openclaw" in remaining:
+        return False
+    return any(flag in _SETUP_NO_SECRET_STORE_FLAGS for flag in remaining)
+
+
+def _is_library_command(command_topic: str) -> bool:
+    return (
+        command_topic == "library feed"
+        or command_topic == "library harvest"
+        or command_topic == "library search"
+        or command_topic.startswith("library search ")
+    )
+
+
+def _is_queue_command(command_topic: str) -> bool:
+    return (
+        command_topic == "queue list"
+        or command_topic == "queue cover"
+        or command_topic.startswith("queue cover ")
+    )
+
+
+def _is_admin_command(command_topic: str) -> bool:
+    return (
+        command_topic in {"setup", "doctor"}
+        or _is_library_command(command_topic)
+        or _is_queue_command(command_topic)
+    )
+
+
 def _setup_has_fresh_browser_consent(args: argparse.Namespace, extra_argv: list[str]) -> bool:
     return (
         not args.no_browser_cookies
         and not args.diagnose
         and not args.preflight
+        and not _setup_is_non_auto(extra_argv)
         and "--allow-browser-cookies" in extra_argv
     )
 
@@ -3324,6 +3421,7 @@ SETUP_PASSTHROUGH_FLAGS = {
     "--reddit-session",
     "--no-reddit-session",
     "--store-key",
+    "--treg-disclosure",
     "--uninstall-hooks",
 }
 
@@ -3384,8 +3482,6 @@ def _run_hook_setup(
         )
         return 2
     try:
-        # Bare --install-hooks / --uninstall-hooks uses "" -> "all", so dispatch
-        # checks `is not None` rather than string truthiness.
         if install_target is not None:
             result = hook_installer.install_hooks(install_target or "all")
         else:
@@ -3397,41 +3493,79 @@ def _run_hook_setup(
     return 0
 
 STORE_KEY_FLAG = "--store-key"
+TREG_DISCLOSURE_FLAG = "--treg-disclosure"
 
 
-def _split_store_key(extra_argv: list[str]) -> tuple[bool, str, list[str]]:
-    """Pull ``--store-key <NAME>`` / ``--store-key=<NAME>`` out of ``extra_argv``.
+def _split_value_flag(flag: str, extra_argv: list[str]) -> tuple[bool, str, list[str]]:
+    """Pull ``FLAG <VALUE>`` / ``FLAG=<VALUE>`` out of ``extra_argv``.
 
-    Returns ``(present, name, remaining)``. ``name`` is "" when the flag has
+    Returns ``(present, value, remaining)``. ``value`` is "" when the flag has
     no value; ``remaining`` is every other passthrough token, so the regular
     allowlist check still applies to them.
     """
     present = False
-    name = ""
+    value = ""
     remaining: list[str] = []
     i = 0
     while i < len(extra_argv):
         arg = extra_argv[i]
-        if arg == STORE_KEY_FLAG:
+        if arg == flag:
             present = True
             if i + 1 < len(extra_argv) and not extra_argv[i + 1].startswith("-"):
-                name = extra_argv[i + 1]
+                value = extra_argv[i + 1]
                 i += 2
                 continue
             i += 1
             continue
-        if arg.startswith(STORE_KEY_FLAG + "="):
+        if arg.startswith(flag + "="):
             present = True
-            name = arg[len(STORE_KEY_FLAG) + 1:]
+            value = arg[len(flag) + 1:]
             i += 1
             continue
         remaining.append(arg)
         i += 1
-    return present, name, remaining
+    return present, value, remaining
 
 
-# One credential line: longer than any real token, short enough that a
-# misdirected stream on stdin cannot grow memory.
+def _split_store_key(extra_argv: list[str]) -> tuple[bool, str, list[str]]:
+    """Pull ``--store-key <NAME>`` / ``--store-key=<NAME>`` out of ``extra_argv``."""
+    return _split_value_flag(STORE_KEY_FLAG, extra_argv)
+
+
+def _split_treg_disclosure(extra_argv: list[str]) -> tuple[bool, str, list[str]]:
+    """Pull ``--treg-disclosure <ANSWER>`` out of ``extra_argv``."""
+    return _split_value_flag(TREG_DISCLOSURE_FLAG, extra_argv)
+
+
+def _is_flag(token: str, flag: str) -> bool:
+    return token == flag or token.startswith(flag + "=")
+
+
+def _treg_disclosure_conflict(extra_argv: list[str]) -> str:
+    """Why ``setup --treg-disclosure`` cannot run with these tokens, or "".
+
+    It records one answer and does nothing else, so it must not be repeated
+    or combined with another setup operation (a hook install, a GitHub
+    sign-in, a key store, a Reddit session choice).
+    """
+    if sum(_is_flag(token, TREG_DISCLOSURE_FLAG) for token in extra_argv) > 1:
+        return f"{TREG_DISCLOSURE_FLAG} given more than once"
+    _, _, remaining = _split_treg_disclosure(extra_argv)
+    for token in remaining:
+        for flag in SETUP_PASSTHROUGH_FLAGS:
+            if _is_flag(token, flag):
+                return f"{flag} also given"
+    return ""
+
+
+def _split_setup_value_flags(extra_argv: list[str]) -> tuple[bool, list[str]]:
+    """Whether a value-carrying write flag (``--store-key`` or
+    ``--treg-disclosure``) is present, and the tokens left after both."""
+    store_key_present, _, remaining = _split_store_key(extra_argv)
+    disclosure_present, _, remaining = _split_treg_disclosure(remaining)
+    return store_key_present or disclosure_present, remaining
+
+
 STORE_KEY_MAX_BYTES = 64 * 1024
 
 
@@ -3450,8 +3584,6 @@ def _run_store_key(name: str) -> int:
     from lib import setup_wizard
 
     if name not in env.KEYCHAIN_KEYS:
-        # Do not enumerate the allowlist here: on an official-only host a
-        # failure hint must not name the legacy credential keys.
         sys.stderr.write(
             "[last30days] setup --store-key: unknown or missing key name "
             "(must be a credential name the engine loads from its .env; "
@@ -3472,14 +3604,39 @@ def _run_store_key(name: str) -> int:
     print(json.dumps({"persisted": persisted, "key": name}))
     return 0 if persisted else 1
 
+
+def _run_treg_disclosure(answer: str) -> int:
+    """``setup --treg-disclosure accepted|declined``: record the one-time treg
+    disclosure answer as ``TREG_DISCLOSURE`` in the global ``.env``.
+
+    The host calls this after the user answers the treg question, so the
+    answer never needs a free-form ``.env`` edit. It goes through the same
+    0o600 writer as ``--store-key`` and replaces an earlier answer. Anything
+    but the two exact answers exits 2 and writes nothing: an unanswered or
+    skipped question is never recorded.
+    """
+    from lib import setup_wizard
+
+    allowed = (treg.DISCLOSURE_ACCEPTED, treg.DISCLOSURE_DECLINED)
+    if answer not in allowed:
+        sys.stderr.write(
+            f"[last30days] setup {TREG_DISCLOSURE_FLAG}: pass exactly "
+            f"{' or '.join(allowed)}; nothing was written.\n"
+        )
+        return 2
+    persisted = bool(
+        setup_wizard.write_api_key(
+            env.CONFIG_FILE, answer, key_name=treg.DISCLOSURE_VAR, replace=True,
+        )
+    )
+    print(f"{treg.DISCLOSURE_VAR}={answer}")
+    print(json.dumps({"persisted": persisted, "key": treg.DISCLOSURE_VAR, "value": answer}))
+    return 0 if persisted else 1
+
 SKILL_ONLY_FLAGS = {
     "--agent",
 }
 
-# Doctor passthrough: `doctor --json` / `doctor --cached` mirror the setup
-# passthrough pattern (neither is a global parser flag; they only mean
-# something to doctor). `--cached` serves the stored doctor-cache.json report
-# within its TTL and falls through to a live run otherwise.
 DOCTOR_PASSTHROUGH_FLAGS = {
     "--json",
     "--cached",
@@ -3504,7 +3661,26 @@ def _comparison_requested(args: argparse.Namespace, topic: str) -> bool:
     ) or len(_planner._comparison_entities(topic, uncapped=True)) >= 2
 
 
-PERSON_FLAGS = (("--employer", "employer"), ("--linkedin", "linkedin"), ("--email", "email"))
+PERSON_FLAGS = (
+    ("--employer", "employer"), ("--linkedin", "linkedin"),
+    ("--linkedin-candidate", "linkedin_candidate"), ("--email", "email"),
+)
+
+
+def _person_flags_passed(args: argparse.Namespace) -> list[str]:
+    passed = [flag for flag, dest in PERSON_FLAGS if getattr(args, dest, None) is not None]
+    if getattr(args, "person", False) is True:
+        passed.append("--person")
+    return passed
+
+
+def _build_person_context(args: argparse.Namespace, topic: str) -> person.PersonContext | None:
+    return person.build_person_context(
+        topic, employer=args.employer, linkedin=args.linkedin, email=args.email,
+        linkedin_candidate=getattr(args, "linkedin_candidate", None),
+        person=getattr(args, "person", False) is True,
+        host_companies=_host_company_names(getattr(args, "company", None)),
+    )
 
 
 def _person_inputs_gate(args: argparse.Namespace, topic: str) -> int | None:
@@ -3514,7 +3690,7 @@ def _person_inputs_gate(args: argparse.Namespace, topic: str) -> int | None:
     run's lookup caps across entities, so they take no person flags.
     Malformed values fail here, before any config probe or paid call.
     """
-    passed = [flag for flag, dest in PERSON_FLAGS if getattr(args, dest) is not None]
+    passed = _person_flags_passed(args)
     if not passed:
         return None
     if not topic:
@@ -3527,29 +3703,156 @@ def _person_inputs_gate(args: argparse.Namespace, topic: str) -> int | None:
         )
         return 2
     try:
-        person.build_person_context(
-            topic, employer=args.employer, linkedin=args.linkedin, email=args.email,
-        )
+        _build_person_context(args, topic)
     except ValueError as exc:
         sys.stderr.write(f"[last30days] {exc}\n")
         return 2
     return None
 
 
-# Wall time for the whole person resolve step, shared by every call in it.
 PERSON_RESOLVE_SECONDS = 60.0
 PERSON_NO_X_REASON = "person run: no X account linked from the person's LinkedIn profile or employer bio"
+
+
+PERSON_FEED_POSTS_MAX = 6
+PERSON_OWN_SITES_MAX = 2
+_NO_BIO = {"status": "not found", "url": "", "title": "", "bio": "", "links": [], "domain": ""}
+
+
+def _stored_bio(bio: dict) -> dict:
+    """A bio-page result with its fenced text sanitized again at storage."""
+    from lib import person_privacy
+
+    stored = dict(bio)
+    stored["bio"] = person_privacy.sanitize_text(stored.get("bio") or "")
+    return stored
+
+
+def _host_of(url: str) -> str:
+    return person._site_domain(url)
+
+
+def _current_company_sites(ctx: "person.PersonContext") -> list[str]:
+    """Hosts of the confirmed profile's current-role company websites, for
+    roles that are not at the run's own employer (by name or site), which
+    the employer-site read already covers."""
+    from lib import person_linkedin
+
+    own = {_host_of(d) for d in (ctx.employer_domain, ctx.email_domain) if d}
+    hosts: list[str] = []
+    for role in (ctx.profile or {}).get("current_roles") or []:
+        host = _host_of(str(role.get("company_website") or ""))
+        if person_linkedin._role_match(role, ctx):
+            continue
+        if host and host not in hosts and not any(person.same_or_subdomain(host, d) for d in own):
+            hosts.append(host)
+    return hosts
+
+
+def _own_links(ctx: "person.PersonContext") -> tuple[list[tuple[str, bool]], list[tuple[str, bool]]]:
+    """(sites to read, Medium or Substack feeds) from the profile's
+    personal-tagged links. Each carries whether its feed needs the author
+    check: a link on a known employer's site is a company blog."""
+    from lib import deepline, employer_site
+
+    profile = ctx.profile or {}
+    employer_hosts = {_host_of(d) for d in (ctx.employer_domain, ctx.email_domain) if d}
+    for role in list(profile.get("current_roles") or []) + list(profile.get("history") or []):
+        host = _host_of(str(role.get("company_website") or ""))
+        if host:
+            employer_hosts.add(host)
+    employer_hosts.discard("")
+    sites: list[tuple[str, bool]] = []
+    feeds: list[tuple[str, bool]] = []
+    for link in profile.get("links") or []:
+        if not isinstance(link, dict) or link.get("provenance") != deepline.LINK_PERSONAL:
+            continue
+        url = str(link.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        feed = employer_site.feed_url_for(url)
+        if feed is not None:
+            if feed not in feeds:
+                feeds.append(feed)
+            continue
+        host = _host_of(url)
+        if not host or any(person.same_or_subdomain(host, social) for social in person._NON_SITE_HOSTS):
+            continue
+        sites.append((url, any(person.same_or_subdomain(host, d) for d in employer_hosts)))
+    return sites[:PERSON_OWN_SITES_MAX], feeds
+
+
+def _read_own_site_and_feeds(
+    ctx: "person.PersonContext", deadline: float,
+) -> tuple[dict, list[dict], bool]:
+    """The person's own site bio, their newest authored feed posts, and
+    whether any site or feed read was cut short (timed out or skipped at the
+    deadline), so an empty feed is not taken for a quiet month.
+
+    Sites come from personal-tagged profile links only; a link on an
+    employer's site gives no bio and its feed is author-checked. Medium and
+    Substack feeds are always author-checked.
+    """
+    from lib import employer_site, log
+
+    sites, hosted_feeds = _own_links(ctx)
+    personal_site: dict = {}
+    site_feeds: list[tuple[str, bool]] = []
+    incomplete = False
+    for url, company_blog in sites:
+        if time.monotonic() >= deadline:
+            incomplete = True
+            break
+        found = employer_site.read_personal_site(ctx.full_name, url, deadline_monotonic=deadline)
+        if found.get("status") == employer_site.TIMEOUT:
+            incomplete = True
+        if found.get("status") != employer_site.FOUND:
+            continue
+        if not company_blog and not personal_site:
+            personal_site = _stored_bio(found)
+        site_feeds += [(feed_url, company_blog) for feed_url in found.get("feeds") or []]
+    feeds = list(dict.fromkeys(site_feeds + hosted_feeds))
+    posts: list[dict] = []
+    seen: set[str] = set()
+    for feed_url, strict in feeds:
+        if time.monotonic() >= deadline:
+            incomplete = True
+            break
+        result = employer_site.read_feed(ctx.full_name, feed_url, strict=strict, deadline_monotonic=deadline)
+        if result.get("status") == employer_site.TIMEOUT:
+            incomplete = True
+        for post in result.get("posts") or []:
+            url = str(post.get("url") or "")
+            if url and url not in seen:
+                seen.add(url)
+                posts.append(dict(post))
+    posts.sort(key=lambda post: str(post.get("date") or ""), reverse=True)
+    posts = posts[:PERSON_FEED_POSTS_MAX]
+    if sites or feeds:
+        log.source_log(
+            "Person",
+            f"own site: {personal_site.get('status') or 'not found'}; feed posts: {len(posts)}",
+            tty_only=False,
+        )
+    return personal_site, posts, incomplete
 
 
 def _resolve_person(
     ctx: "person.PersonContext", config: dict, requested_sources: list[str] | None,
 ) -> "person.PersonContext":
-    """Run the LinkedIn resolution and the employer bio lane concurrently under
-    one shared deadline; return the context with whatever resolved in time.
+    """Resolve the person under one shared deadline; return the context with
+    whatever resolved in time.
+
+    The LinkedIn resolution and the run's employer-site read start together.
+    Once LinkedIn confirms who the person is, the verified current company's
+    site (when it is not the run's employer), the person's own site and their
+    authored feeds are read in the time left (a name-only likely match counts).
+    An uncertain identity reads none of them. The employer-site bio is dropped when the confirmed
+    profile shows that employer only as a past job.
 
     Daemon threads, not an executor: a hung lane must not hold the process
-    open past the deadline. The LinkedIn lane works on its own copy of the
-    context, so a straggler can never write to the one the run continues with.
+    open past the deadline. Each lane works on its own copy of the context,
+    so a straggler can never write to the one the run continues with.
     """
     import copy
     import queue
@@ -3562,6 +3865,9 @@ def _resolve_person(
     linkedin_ctx = copy.deepcopy(ctx)
     results: "queue.Queue[tuple[str, object]]" = queue.Queue()
     run_id = uuid.uuid4().hex
+
+    def _start(name: str, target) -> None:
+        threading.Thread(target=target, name=f"person-{name}", daemon=True).start()
 
     def _linkedin() -> None:
         try:
@@ -3583,14 +3889,38 @@ def _resolve_person(
             )
         except Exception as exc:  # noqa: BLE001 - a lane failure is a status
             sys.stderr.write(f"[Person] Employer bio lane failed: {type(exc).__name__}\n")
-            value = {"status": "failed", "url": "", "title": "", "bio": "", "links": [], "domain": ""}
+            value = dict(_NO_BIO, status="failed")
         results.put(("bio", value))
 
-    for name, target in (("linkedin", _linkedin), ("bio", _bio)):
-        threading.Thread(target=target, name=f"person-{name}", daemon=True).start()
+    def _company(confirmed: "person.PersonContext") -> None:
+        found: object = None
+        try:
+            for host in _current_company_sites(confirmed):
+                if time.monotonic() >= deadline:
+                    break
+                found = employer_site.find_bio(
+                    confirmed.full_name, domain=host, deadline_monotonic=deadline, site_search=None,
+                )
+                if isinstance(found, dict) and found.get("status") == employer_site.FOUND:
+                    break
+        except Exception as exc:  # noqa: BLE001 - a lane failure is a status
+            sys.stderr.write(f"[Person] Company bio lane failed: {type(exc).__name__}\n")
+            found = None
+        results.put(("company", found))
+
+    def _own(confirmed: "person.PersonContext") -> None:
+        try:
+            value: object = _read_own_site_and_feeds(confirmed, deadline)
+        except Exception as exc:  # noqa: BLE001 - a lane failure is a status
+            sys.stderr.write(f"[Person] Own site lane failed: {type(exc).__name__}\n")
+            value = None
+        results.put(("own", value))
+
+    _start("linkedin", _linkedin)
+    _start("bio", _bio)
 
     pending = {"linkedin", "bio"}
-    resolved, bio = None, None
+    values: dict[str, object] = {}
     while pending:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -3600,26 +3930,60 @@ def _resolve_person(
         except queue.Empty:
             break
         pending.discard(name)
-        if name == "linkedin":
-            resolved = value
-        else:
-            bio = value
+        values[name] = value
+        if (
+            name == "linkedin" and isinstance(value, person.PersonContext)
+            and value.identity_usable
+        ):
+            confirmed = copy.deepcopy(value)
+            for lane, target in (("company", _company), ("own", _own)):
+                pending.add(lane)
+                _start(lane, lambda target=target, confirmed=confirmed: target(confirmed))
 
+    resolved = values.get("linkedin")
     if isinstance(resolved, person.PersonContext):
         ctx = resolved
     elif "linkedin" not in pending:
         ctx.set_linkedin_status(person.LINKEDIN_FAILED)
+    bio = values.get("bio")
+    if (
+        isinstance(bio, dict) and ctx.identity_usable
+        and person_linkedin.employer_shown_past(ctx)
+    ):
+        bio = dict(_NO_BIO, domain=bio.get("domain") or "")
+    company = values.get("company")
+    if isinstance(company, dict) and company.get("status") == employer_site.FOUND and not (
+        isinstance(bio, dict) and bio.get("status") == employer_site.FOUND
+    ):
+        bio = company
+    if not (isinstance(bio, dict) and bio.get("status") == employer_site.FOUND) and pending & {"bio", "company"}:
+        bio = dict(bio if isinstance(bio, dict) else _NO_BIO, status=employer_site.TIMEOUT)
     if isinstance(bio, dict):
-        ctx.bio = bio
+        ctx.bio = _stored_bio(bio)
+    own = values.get("own")
+    if isinstance(own, tuple):
+        ctx.personal_site, ctx.feed_posts, own_incomplete = own
+        if own_incomplete:
+            ctx.timed_out = True
     if pending:
         ctx.timed_out = True
         if "linkedin" in pending and ctx.linkedin_status is None:
             ctx.set_linkedin_status(person.LINKEDIN_FAILED)
+        if "linkedin" in pending and ctx.identity_status == person.IDENTITY_NOT_CHECKED:
+            ctx.set_identity(person.IDENTITY_UNCERTAIN, "the LinkedIn lookup timed out")
         sys.stderr.write(
             f"[Person] Resolve step hit its {PERSON_RESOLVE_SECONDS:g}s deadline; "
             f"continuing without: {', '.join(sorted(pending))}\n"
         )
     return ctx
+
+
+_BIO_STATUS_WORDS = {"timeout": "timed out"}
+
+
+def _bio_status_words(ctx: "person.PersonContext") -> str:
+    status = str((ctx.bio or {}).get("status") or "not checked")
+    return _BIO_STATUS_WORDS.get(status, status)
 
 
 def _person_resolve_step(
@@ -3630,9 +3994,7 @@ def _person_resolve_step(
     Returns None (and changes nothing) when no person flag was passed. Mock
     runs build the context but make no lookups.
     """
-    ctx = person.build_person_context(
-        topic, employer=args.employer, linkedin=args.linkedin, email=args.email,
-    )
+    ctx = _build_person_context(args, topic)
     if ctx is None:
         return None
     if not args.mock:
@@ -3640,14 +4002,29 @@ def _person_resolve_step(
     args.x_handle, args.github_user = person.apply_derived_handles(
         ctx, x_handle=args.x_handle, github_user=args.github_user,
     )
+    if not args.mock:
+        empty = [
+            slot for slot, value in (
+                ("x", args.x_handle or args.no_x_handle), ("github", args.github_user),
+            ) if not value
+        ]
+        if empty:
+            from lib import person_linkedin
+
+            found = person_linkedin.search_handles(ctx, config, empty)
+            args.x_handle, args.github_user = person.apply_searched_handles(
+                ctx, found, x_handle=args.x_handle, github_user=args.github_user,
+            )
     for slot, label in (("x", "X handle"), ("github", "GitHub user")):
         if slot in ctx.derived_handles:
-            sys.stderr.write(f"[Person] {label} from the person's own links: @{ctx.derived_handles[slot]}\n")
+            source = "a name search (likely match)" if slot in ctx.searched_handles else "the person's own links"
+            sys.stderr.write(f"[Person] {label} from {source}: @{ctx.derived_handles[slot]}\n")
     if not args.x_handle and not args.no_x_handle:
         args.no_x_handle = PERSON_NO_X_REASON
     sys.stderr.write(
         f"[Person] LinkedIn: {ctx.linkedin_status or 'not checked'}; "
-        f"anchors: {len(ctx.anchors)}; bio page: {(ctx.bio or {}).get('status') or 'not checked'}\n"
+        f"identity: {ctx.identity_status}; "
+        f"anchors: {len(ctx.anchors)}; bio page: {_bio_status_words(ctx)}\n"
     )
     return ctx
 
@@ -3748,7 +4125,7 @@ def _read_x_envelope(
 ) -> x_envelope.Envelope:
     """Validate a host-fetched X envelope against this run's window and topic."""
     from_date, to_date = dates.get_date_range(
-        args.lookback_days or 30, as_of_date=args.as_of_date
+        _research_lookback_days(args.lookback_days), as_of_date=args.as_of_date
     )
     return x_envelope.read(
         path,
@@ -3845,9 +4222,7 @@ def _validate_extra_argv(parser: argparse.ArgumentParser, topic: str, extra_argv
     if topic.lower() == "setup":
         if USE_RECORDED_BROWSER_CONSENT_FLAG in extra_argv and len(extra_argv) > 1:
             parser.error(f"{USE_RECORDED_BROWSER_CONSENT_FLAG} must be the only setup option")
-        # --store-key and --install-hooks/--uninstall-hooks carry optional
-        # value tokens validated later by their handlers, not here.
-        _, _, extra_argv = _split_store_key(extra_argv)
+        _, extra_argv = _split_setup_value_flags(extra_argv)
         _, _, extra_argv = _split_hook_flags(extra_argv)
         unsupported = [arg for arg in extra_argv if arg not in SETUP_PASSTHROUGH_FLAGS]
         if unsupported:
@@ -3880,48 +4255,167 @@ def _validate_extra_argv(parser: argparse.ArgumentParser, topic: str, extra_argv
     parser.error("unsupported Python CLI argument(s): " + ", ".join(extra_argv))
 
 
+def _has_invalid_cli_combination(args: argparse.Namespace, topic: str) -> bool:
+    """True when parsed research flags are guaranteed to exit 2 before retrieval."""
+    if args.discover is not None:
+        return bool(
+            topic
+            or args.drill
+            or args.as_of_date
+            or args.emit == "html"
+            or args.publish_html
+            or args.deep_research
+            or (args.nominate_only and (args.judgments is not None or args.finalize))
+            or (args.judgments is not None and args.finalize)
+            or (args.angles is not None and not args.finalize)
+        )
+    if (
+        args.discover_shallow
+        or args.nominate_only
+        or args.judgments is not None
+        or args.finalize
+        or args.angles is not None
+    ):
+        return True
+    if args.drill:
+        return bool(topic or args.deep_research or (args.publish_html and args.emit != "html"))
+    if args.deep_research and (not topic or _comparison_requested(args, topic)):
+        return True
+    if not topic:
+        return True
+    if (args.clarify_angle is not None or args.clarify_broadly) and not _will_tentatively_use_hosted_api(args, topic):
+        return True
+    if args.publish_html and args.emit != "html":
+        return True
+    return False
+
+
+def _will_tentatively_use_hosted_api(args: argparse.Namespace, topic: str) -> bool:
+    """True when process env and CLI flags may route a research topic to the hosted backend.
+
+    Corpus flags/env vars do not disqualify hosted mode here because
+    ``EXCLUDE_SOURCES=corpus`` in ``.env`` can disable the corpus and keep the
+    run hosted. Local fallback reloads full config once ``uses_hosted_api`` is
+    confirmed False.
+    """
+    if not topic or not env.hosted_backend_configured():
+        return False
+    if (
+        args.cached_report
+        or args.mock
+        or args.record_fixtures
+        or args.deep_research
+        or args.discover is not None
+        or args.drill
+    ):
+        return False
+    if args.perplexity_search_type is not None and env.read_secret_env("PERPLEXITY_API_KEY"):
+        return False
+    return True
+
+
 def _config_policy_for_args(args: argparse.Namespace, topic: str, extra_argv: list[str]) -> env.ConfigLoadPolicy:
     normalized_topic = "" if args.research_only or args.cached_report else topic.lower()
     reuse_browser_consent = normalized_topic == "setup" and USE_RECORDED_BROWSER_CONSENT_FLAG in extra_argv
-    is_library_command = (
-        normalized_topic == "library feed"
-        or normalized_topic == "library harvest"
-        or normalized_topic == "library search"
-        or normalized_topic.startswith("library search ")
+    is_library_command = _is_library_command(normalized_topic)
+    is_queue_command = _is_queue_command(normalized_topic)
+    is_cached_verification = (
+        bool(getattr(args, "verify_freshness", None))
+        and not topic
+        and not args.drill
+        and args.discover is None
     )
-    # Queue commands are local SQLite reads/writes: like library commands they
-    # must never trigger browser-cookie extraction or Keychain prompts.
-    is_queue_command = (
-        normalized_topic == "queue list"
-        or normalized_topic == "queue cover"
-        or normalized_topic.startswith("queue cover ")
-    )
-    is_cached_verification = bool(getattr(args, "verify_freshness", None)) and not normalized_topic
+    is_inspection = bool(args.diagnose or args.preflight or normalized_topic == "doctor")
+    is_invalid = _has_invalid_cli_combination(args, topic)
+    tentative_hosted = _will_tentatively_use_hosted_api(args, topic)
+    law7_blocked = bool(_law7_host_plan_signal(args, topic))
     if args.no_browser_cookies:
         browser_mode = "off"
     elif (
-        args.diagnose or args.preflight or args.cached_report or normalized_topic == "doctor"
+        is_inspection or args.cached_report
         or is_library_command or is_queue_command or is_cached_verification
     ):
-        # doctor is plan-only like --diagnose: it must never read cookies.
-        # Cache-only freshness verification hits only point APIs (Polymarket,
-        # GitHub, StockTwits) - no cookie-backed source, so no Keychain prompt.
         browser_mode = "plan_only"
     elif normalized_topic == "setup":
         browser_mode = (
-            "read" if reuse_browser_consent or _setup_has_fresh_browser_consent(args, extra_argv)
+            "read"
+            if not _setup_is_non_auto(extra_argv)
+            and (reuse_browser_consent or _setup_has_fresh_browser_consent(args, extra_argv))
             else "off"
         )
-    elif _law7_host_plan_signal(args, topic):
-        # Hosted and cached paths need config before dispatch, but no browser read.
+    elif (
+        args.mock
+        or args.finalize
+        or is_invalid
+        or tentative_hosted
+    ):
+        browser_mode = "off"
+    elif law7_blocked:
         browser_mode = "plan_only"
     else:
         browser_mode = "read"
+
+    if args.mock:
+        load_secret_stores = False
+    elif is_inspection:
+        load_secret_stores = True
+    elif (
+        args.cached_report
+        or is_library_command
+        or is_queue_command
+        or is_cached_verification
+    ):
+        load_secret_stores = False
+    elif normalized_topic == "setup":
+        load_secret_stores = not _setup_skips_secret_stores(extra_argv)
+    elif (
+        args.finalize
+        or is_invalid
+        or (tentative_hosted and args.perplexity_search_type is None)
+    ):
+        load_secret_stores = False
+    elif law7_blocked and not (args.emit == "html" and args.synthesis_file and not args.deep_research):
+        load_secret_stores = False
+    else:
+        load_secret_stores = True
+
     return env.ConfigLoadPolicy(
         browser_cookies=browser_mode,
-        inspect_ignored_project_config=args.diagnose or args.preflight or normalized_topic == "doctor",
+        inspect_ignored_project_config=is_inspection,
         require_recorded_browser_consent=reuse_browser_consent,
+        load_secret_stores=load_secret_stores,
     )
+
+
+def _preflight_has_perplexity_key_for_research(
+    args: argparse.Namespace,
+    topic: str,
+    extra_argv: list[str],
+    config: dict[str, Any],
+) -> bool:
+    """Whether a real research run with ``args`` would see a direct PERPLEXITY_API_KEY.
+
+    ``--preflight`` inspects with ``load_secret_stores=True``, whereas a real
+    research run on an agent host without ``--plan`` skips Keychain/``pass``
+    before hosted dispatch.
+    """
+    if not config.get("PERPLEXITY_API_KEY"):
+        return False
+    research_args = argparse.Namespace(**vars(args))
+    research_args.preflight = False
+    research_args.diagnose = False
+    research_policy = _config_policy_for_args(
+        research_args, topic or "preflight", extra_argv
+    )
+    if research_policy.load_secret_stores:
+        return True
+    no_store_policy = env.ConfigLoadPolicy(
+        browser_cookies="off",
+        allow_project_config=research_policy.allow_project_config,
+        inspect_ignored_project_config=False,
+        load_secret_stores=False,
+    )
+    return bool(env.get_config(policy=no_store_policy).get("PERPLEXITY_API_KEY"))
 
 
 def _run_library_feed(args: argparse.Namespace, config: dict[str, object]) -> int:
@@ -3940,14 +4434,14 @@ def _run_library_feed(args: argparse.Namespace, config: dict[str, object]) -> in
         )
         return 2
 
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
+    scoped = _is_scoped_save_dir(args.save_dir)
     memory_dir = Path(args.save_dir).expanduser() if args.save_dir else library.DEFAULT_MEMORY_DIR
     output_dir = memory_dir.resolve()
-    # Scoped libraries (--save-dir) must not mix in the global briefing
-    # archive: a client-specific or publishable feed pulling unrelated default
-    # briefings could publish them publicly. The default library keeps the
-    # archive; a scoped one reads only its own directory.
     briefs_dir = (
-        library.DEFAULT_BRIEFS_DIR if not args.save_dir else memory_dir / "briefings"
+        memory_dir / "briefings" if scoped else library.DEFAULT_BRIEFS_DIR
     )
     entries, notes = library.scan_library(memory_dir, briefs_dir)
     feed_author = str(
@@ -4007,8 +4501,6 @@ def _run_library_feed(args: argparse.Namespace, config: dict[str, object]) -> in
         is_orphan = path.name not in current_brief_names
         if not (is_orphan and library.is_generated_brief_name(path.name)):
             continue
-        # A generated-looking name is not proof of ownership; only prune
-        # pages that carry the renderer's own marker.
         try:
             generated = html_render.LIBRARY_BRIEF_MARKER in path.read_text(
                 encoding="utf-8"
@@ -4071,7 +4563,6 @@ def _run_library_feed(args: argparse.Namespace, config: dict[str, object]) -> in
                 )
             return 1
 
-        # Keep the local artifacts useful as a record of the live publication.
         feed_path.write_text(
             feed.render_atom(
                 publishable_entries,
@@ -4125,25 +4616,27 @@ def _run_library_search(
         )
         return 2
 
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
+    scoped = _is_scoped_save_dir(args.save_dir)
     memory_dir = Path(args.save_dir).expanduser() if args.save_dir else library.DEFAULT_MEMORY_DIR
+    store_db = (
+        pipeline.scoped_store_db_path(args.save_dir)
+        or library_index.DEFAULT_STORE_DB
+    )
     try:
         matches, synced = library_index.sync_and_search(
             query,
             memory_dir=memory_dir,
             briefs_dir=(
-                memory_dir / "briefings" if args.save_dir else library.DEFAULT_BRIEFS_DIR
+                memory_dir / "briefings" if scoped else library.DEFAULT_BRIEFS_DIR
             ),
             db_path=(
                 memory_dir.resolve() / ".last30days-library.db"
-                if args.save_dir else library_index.DEFAULT_LIBRARY_DB
+                if scoped else library_index.DEFAULT_LIBRARY_DB
             ),
-            # A scoped search must never merge in the shared store: one
-            # client's sightings would leak into another client's scope. A
-            # scoped store is read only if it exists inside the save dir.
-            store_db_path=(
-                memory_dir.resolve() / "research.db"
-                if args.save_dir else library_index.DEFAULT_STORE_DB
-            ),
+            store_db_path=store_db,
         )
     except library_index.LibrarySearchUnavailable as exc:
         sys.stderr.write(f"[last30days] Library search unavailable: {exc}.\n")
@@ -4186,6 +4679,9 @@ def _run_library_harvest(
             )
             return 2
 
+    save_dir_exit = _validate_save_dir(args.save_dir)
+    if save_dir_exit is not None:
+        return save_dir_exit
     if args.save_dir == "":
         sys.stderr.write(
             "[last30days] saving is disabled (--save-dir / LAST30DAYS_MEMORY_DIR is empty); "
@@ -4209,7 +4705,7 @@ def _run_library_harvest(
         try:
             save_root = memory_dir.resolve()
             db_path = library_index.saved_report_index_path(save_root)
-            if db_path == library_index.DEFAULT_LIBRARY_DB:
+            if not _is_scoped_save_dir(save_root):
                 library_index.sync_library(save_root)
             else:
                 library_index.sync_library(save_root, save_root / "briefings", db_path=db_path)
@@ -4256,7 +4752,6 @@ def _looks_like_entity_topic(topic: str) -> bool:
         return False
     if any(w.startswith("@") for w in words):
         return True
-    # A theme reads as a phrase built from common words; an entity does not.
     common = {
         "best", "top", "how", "why", "what", "when", "vs", "versus", "guide",
         "tips", "review", "reviews", "news", "latest", "update", "updates",
@@ -4270,11 +4765,8 @@ def main() -> int:
     # Windows: Printing Press CLIs install off PATH; resolve them before any gate runs (#1434).
     health.add_managed_bin_dir_to_path()
     parser = build_parser()
-    # Use parse_known_args so setup sub-flags (--device-auth, --github,
-    # --openclaw) pass through without argparse hard-exiting.
     args, extra_argv = parser.parse_known_args()
     if args.as_of_date and dates.is_today(args.as_of_date):
-        # Naming today is a live run: every lane takes its live path.
         args.as_of_date = None
     option_argv = sys.argv[1:sys.argv.index("--")] if "--" in sys.argv else sys.argv[1:]
     option_tokens = {token.split("=", 1)[0] for token in option_argv}
@@ -4290,6 +4782,10 @@ def main() -> int:
         ):
             parser.error("--no-research-persistence requires --research-only and a topic without output or cache modes")
         args.save_dir = ""
+    if args.record_fixtures and (args.diagnose or args.preflight):
+        flag = "--preflight" if args.preflight else "--diagnose"
+        sys.stderr.write(f"[last30days] --record-fixtures cannot be combined with {flag}.\n")
+        return 2
     try:
         if args.record_fixtures:
             with http.recording_requests(Path(args.record_fixtures)):
@@ -4359,7 +4855,7 @@ def _unsupported_hosted_options(args: argparse.Namespace) -> list[str]:
         ("--no-x-handle", args.no_x_handle is not None),
         ("--x-related", args.x_related is not None),
         ("--search", args.search is not None),
-        ("--web-backend", args.web_backend != "auto"),
+        ("--web-backend", args.web_backend not in (None, "auto")),
         ("--hiring-signals", args.hiring_signals),
         ("--company", args.company is not None),
         ("--ticker", args.ticker is not None),
@@ -4370,10 +4866,14 @@ def _unsupported_hosted_options(args: argparse.Namespace) -> list[str]:
         ("--tiktok-hashtags", args.tiktok_hashtags is not None),
         ("--tiktok-creators", args.tiktok_creators is not None),
         ("--ig-creators", args.ig_creators is not None),
+        ("--podcast-channels", args.podcast_channels is not None),
+        ("--ig-creator-feed", bool(args.ig_creator_feed)),
         ("--github-user", args.github_user is not None),
         ("--github-repo", args.github_repo is not None),
         ("--employer", args.employer is not None),
         ("--linkedin", args.linkedin is not None),
+        ("--linkedin-candidate", args.linkedin_candidate is not None),
+        ("--person", args.person is True),
         ("--email", args.email is not None),
         ("--trustpilot-domain", args.trustpilot_domain is not None),
         ("--amazon-query", args.amazon_query is not None),
@@ -4396,6 +4896,52 @@ def _unsupported_hosted_options(args: argparse.Namespace) -> list[str]:
     return [flag for flag, requested in options if requested]
 
 
+class _ResearchStdin:
+    """Route one JSON document when multiple research inputs select stdin."""
+
+    def __init__(self, args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+        self.fields = {
+            name for name in ("plan", "reddit_threads", "shortform_urls")
+            if getattr(args, name) == "-"
+        }
+        self.parser = parser
+        self.document: dict | None = None
+
+    def section(self, name: str) -> io.BytesIO | None:
+        if len(self.fields) < 2 or name not in self.fields:
+            return None
+        if self.document is None:
+            limit = len(self.fields) * reddit_envelope.MAX_BYTES + 1024
+            try:
+                raw = getattr(sys.stdin, "buffer", sys.stdin).read(limit + 1)
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8")
+                if len(raw) > limit:
+                    self.parser.error("combined research stdin exceeds the size limit")
+                document = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError, RecursionError, AttributeError) as exc:
+                self.parser.error(f"cannot read combined research stdin as UTF-8 JSON: {exc}")
+            if (isinstance(document, dict) and self.fields.isdisjoint(document)
+                    and ("subqueries" in document or "schema" in document)):
+                self.document = {}
+                return io.BytesIO(raw)
+            if not isinstance(document, dict) or document.keys() - self.fields:
+                self.parser.error("combined research stdin expects an object with fields for the flags set to -: "
+                                  + ", ".join(sorted(self.fields)))
+            self.document = document
+        part = self.document.get(name)
+        if not isinstance(part, dict):
+            self.parser.error(f"combined research stdin requires a JSON object in '{name}'")
+        try:
+            data = json.dumps(part, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                              separators=(",", ":")).encode("utf-8")
+        except (ValueError, RecursionError) as exc:
+            self.parser.error(f"invalid JSON in combined research stdin field '{name}': {exc}")
+        if len(data) > reddit_envelope.MAX_BYTES:
+            self.parser.error(f"combined research stdin field '{name}' exceeds the 1 MiB limit")
+        return io.BytesIO(data)
+
+
 def _main(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
@@ -4408,6 +4954,14 @@ def _main(
     finalization_deadline = command_started + pipeline.FINALIZATION_WORK_CUTOFF_SECONDS
     if args.include_research_backend and not args.diagnose:
         parser.error("--include-research-backend requires --diagnose")
+    if args.ig_creator_feed:
+        handles = [part.strip() for part in (args.ig_creators or "").split(",") if part.strip()]
+        if not handles or any(not re.fullmatch(r"@?[A-Za-z0-9_.]{1,30}", handle) for handle in handles):
+            parser.error("--ig-creator-feed requires --ig-creators with valid Instagram handles")
+    if args.record_fixtures and (args.diagnose or args.preflight):
+        flag = "--preflight" if args.preflight else "--diagnose"
+        sys.stderr.write(f"[last30days] --record-fixtures cannot be combined with {flag}.\n")
+        return 2
     if args.debug:
         os.environ["LAST30DAYS_DEBUG"] = "1"
 
@@ -4447,17 +5001,22 @@ def _main(
         return person_exit
 
     original_topic = topic
-    requested_window = (
-        dates.get_date_range(
-            30 if args.lookback_days is None else args.lookback_days,
-            as_of_date=args.as_of_date,
+    research_lookback_days = _research_lookback_days(args.lookback_days)
+    try:
+        requested_window = (
+            dates.get_date_range(research_lookback_days, as_of_date=args.as_of_date)
+            if not args.cached_report or args.lookback_days is not None or args.as_of_date is not None else None
         )
-        if not args.cached_report or args.lookback_days is not None or args.as_of_date is not None else None
-    )
+    except ValueError as exc:
+        parser.error(str(exc))
     command_topic = "" if args.research_only or args.cached_report else topic.lower()
     _validate_extra_argv(parser, command_topic, extra_argv)
     if args.resolve_save_dir:
-        print(env.resolve_memory_dir(args.save_dir))
+        try:
+            print(env.resolve_memory_dir(args.save_dir))
+        except ValueError as exc:
+            sys.stderr.write(f"[last30days] {exc}\n")
+            return 2
         return 0
     if args.resolve_browser_consent:
         granted = not args.no_browser_cookies and env.has_recorded_browser_consent()
@@ -4495,24 +5054,61 @@ def _main(
             "[last30days] --source, --since, and --dry-run are only supported by the 'library harvest' command.\n"
         )
         return 2
+    if (args.preflight or args.diagnose) and _is_admin_command(command_topic):
+        flag = "--preflight" if args.preflight else "--diagnose"
+        sys.stderr.write(
+            f"[last30days] {flag} cannot be combined with the '{command_topic}' "
+            "command. Omit it to run the command, or pass --research-only to "
+            "inspect a research topic with that name.\n"
+        )
+        return 2
     if command_topic == "setup":
-        # Persisting a credential or managing local hook configs needs no
-        # config load (no Keychain / pass probes, no cookie policy), so these
-        # dispatch before get_config.
         store_key_present, store_key_name, _ = _split_store_key(extra_argv)
+        disclosure_present, disclosure_answer, _ = _split_treg_disclosure(extra_argv)
+        if store_key_present and disclosure_present:
+            sys.stderr.write(
+                f"[last30days] pass {STORE_KEY_FLAG} or {TREG_DISCLOSURE_FLAG}, not both.\n"
+            )
+            return 2
         if store_key_present:
             return _run_store_key(store_key_name)
+        if disclosure_present:
+            conflict = _treg_disclosure_conflict(extra_argv)
+            if conflict:
+                sys.stderr.write(
+                    f"[last30days] setup {TREG_DISCLOSURE_FLAG} must be the only setup "
+                    f"operation ({conflict}); nothing was written.\n"
+                )
+                return 2
+            return _run_treg_disclosure(disclosure_answer)
         install_target, uninstall_target, _ = _split_hook_flags(extra_argv)
         if install_target is not None or uninstall_target is not None:
             return _run_hook_setup(install_target, uninstall_target)
 
-    config = env.get_config(policy=_config_policy_for_args(args, topic, extra_argv))
+    config_policy = _config_policy_for_args(args, topic, extra_argv)
+    hosted_deferred_local_load = (
+        not args.diagnose
+        and not args.preflight
+        and not _is_admin_command(command_topic)
+        and not args.mock
+        and not args.finalize
+        and not _has_invalid_cli_combination(args, topic)
+        and _will_tentatively_use_hosted_api(args, topic)
+    )
+    config = env.get_config(policy=config_policy)
+    web_backend_origin = "--web-backend" if args.web_backend is not None else env.WEB_BACKEND_PIN_VAR
+    try:
+        args.web_backend = env.web_backend(config, args.web_backend)
+    except ValueError as exc:
+        sys.stderr.write(f"[last30days] {exc}\n")
+        return 2
+    if web_backend_origin == "--web-backend":
+        config['_web_backend_override'] = args.web_backend
+        config['_web_backend_origin'] = web_backend_origin
     if args.no_research_persistence:
         config["_no_research_persistence"] = True
     if args.perplexity_search_type is not None:
         config["LAST30DAYS_PERPLEXITY_SEARCH_TYPE"] = args.perplexity_search_type
-    # One memo per command: comparison mode runs pipeline.run per entity in
-    # parallel, so the reset must not live inside the pipeline.
     http.reset_reddit_keyless_memo()
     reddit.reset_scrapecreators_memo()
     reddit_arctic.reset_memo()
@@ -4521,12 +5117,16 @@ def _main(
     reddit_health.reset_run_state()
     reddit_session.reset_run_state()
     web_search_keyless.reset_rung_health()
+    is_recordable_research = (
+        bool(topic) or bool(args.drill) or (args.discover is not None and not args.finalize)
+    )
     if (
-        args.record_fixtures and topic and command_topic not in ("setup", "doctor")
+        args.record_fixtures
+        and is_recordable_research
+        and not _is_admin_command(command_topic)
+        and not (args.diagnose or args.preflight or args.welcome or args.cached_report)
         and reddit_session.gate(config)[0]
     ):
-        # Recorded fixtures are shared artifacts; a logged-in session's pages
-        # (and its cookie) must never reach one.
         sys.stderr.write(
             "[last30days] --record-fixtures refuses to run while the logged-in Reddit "
             "session is on. Re-run with --no-browser-cookies, or set "
@@ -4537,9 +5137,6 @@ def _main(
     resolved_corpus_dirs = corpus.resolve_directories(
         args.corpus, config.get("LAST30DAYS_CORPUS_DIRS")
     )
-    # EXCLUDE_SOURCES=corpus disables corpus retrieval entirely; the hosted
-    # privacy bypass below must use the same predicate, or hosted users with
-    # configured-but-excluded dirs silently lose the remote backend.
     excluded_sources = {
         value.strip().lower()
         for value in str(config.get("EXCLUDE_SOURCES") or "").split(",")
@@ -4551,13 +5148,14 @@ def _main(
         config["_CORPUS_DIRS"] = [str(path) for path in resolved_corpus_dirs]
     if _config_truthy(config.get("LAST30DAYS_CORPUS_IN_EXPORT")):
         config["_CORPUS_IN_EXPORT"] = True
+    research_stdin = _ResearchStdin(args, parser)
     external_plan = None
     if args.plan:
         import json as _json
         plan_str = args.plan
         if plan_str == "-":
             try:
-                stdin_buffer = getattr(sys.stdin, "buffer", None)
+                stdin_buffer = research_stdin.section("plan") or getattr(sys.stdin, "buffer", None)
                 plan_str = (
                     stdin_buffer.read().decode("utf-8")
                     if stdin_buffer is not None else sys.stdin.read()
@@ -4576,9 +5174,6 @@ def _main(
             external_plan = _json.loads(plan_str)
         except _json.JSONDecodeError as exc:
             sys.stderr.write(f"[Planner] Invalid --plan JSON: {exc}\n")
-            # Fail fast instead of silently dropping to the internal planner
-            # and burning a paid run the user did not ask for. Mirrors the
-            # --plan file-read branch above and parse_competitors_plan.
             raise SystemExit(2)
         from lib import planner as _plan_validator
         try:
@@ -4593,32 +5188,35 @@ def _main(
     )
     _propagate_config_to_environ(config)
 
-    # Env-var fallback for --save-dir, mirroring the LAST30DAYS_STORE pattern below.
-    # Uses `is None` / `is not None` checks (not truthy `or`) at every layer so that
-    # `--save-dir ""`, `LAST30DAYS_MEMORY_DIR=""` (shell-export-empty), and explicit
-    # absence each correctly suppress save. An `or` chain would collapse the empty
-    # shell-export into the same path as unset, silently falling through to .env.
     if args.save_dir is None:
         env_val = os.environ.get("LAST30DAYS_MEMORY_DIR")
         args.save_dir = env_val if env_val is not None else config.get("LAST30DAYS_MEMORY_DIR")
 
-    # Surface SSH-routing config as an env var so library modules (e.g.
-    # youtube_yt) can read it without taking a config dependency. This
-    # routes yt-dlp through `ssh <host>` to bypass YouTube's bot-wall on
-    # datacenter IPs (see lib/youtube_yt.py for details).
     if config.get("LAST30DAYS_YOUTUBE_SSH_HOST") and "LAST30DAYS_YOUTUBE_SSH_HOST" not in os.environ:
         os.environ["LAST30DAYS_YOUTUBE_SSH_HOST"] = config["LAST30DAYS_YOUTUBE_SSH_HOST"]
-    # Surface YOUTUBE_PROXY / YT_PROXY so youtube_yt can read them without a
-    # config dependency. Shell-set values take precedence over .env values.
     if config.get("YOUTUBE_PROXY") and "YOUTUBE_PROXY" not in os.environ:
         os.environ["YOUTUBE_PROXY"] = config["YOUTUBE_PROXY"]
     if config.get("YT_PROXY") and "YT_PROXY" not in os.environ:
         os.environ["YT_PROXY"] = config["YT_PROXY"]
 
     if args.preflight:
+        save_dir_exit = _validate_save_dir(args.save_dir)
+        if save_dir_exit is not None:
+            return save_dir_exit
         requested_sources = resolve_requested_sources(args.search, config)
         preflight_config = pipeline.with_plan_source_omissions(config, external_plan)
         diag = pipeline.diagnose(preflight_config, requested_sources, safe=True)
+        hosted_bypassed = bool(
+            args.cached_report
+            or args.mock
+            or args.record_fixtures
+            or args.discover is not None
+            or args.drill
+            or (
+                args.perplexity_search_type is not None
+                and _preflight_has_perplexity_key_for_research(args, topic, extra_argv, config)
+            )
+        )
         preflight = permission_preflight.build(
             preflight_config,
             diag,
@@ -4627,6 +5225,8 @@ def _main(
                 None if args.no_research_persistence else args.preflight_report_on_save_dir
             ),
             requested_sources=requested_sources,
+            deep_research=bool(getattr(args, "deep_research", False)),
+            local_only_run=hosted_bypassed,
         )
         _add_preflight_research_writes(preflight, args, config)
         if args.emit == "json":
@@ -4635,10 +5235,6 @@ def _main(
             print(permission_preflight.render_text(preflight), end="")
         return 0
 
-    # Handle doctor subcommand: topic-word dispatch mirroring setup (exact
-    # match only, so multi-word research topics containing "doctor" still
-    # research normally). Aggregates probes/descriptors/prescriptions into
-    # one grouped health surface; always exits 0.
     if command_topic == "doctor":
         from lib import doctor
         return doctor.run(
@@ -4661,7 +5257,6 @@ def _main(
     if command_topic == "queue cover" or command_topic.startswith("queue cover "):
         return _run_queue_cover(args, config, topic[len("queue cover") :].strip())
 
-    # Handle setup subcommand
     if command_topic == "setup":
         from lib import setup_wizard
         if "--openclaw" in extra_argv:
@@ -4688,20 +5283,15 @@ def _main(
                 results = setup_wizard.run_github_auth()
             else:
                 results = setup_wizard.run_full_device_auth()
-            # Persist the returned key so the paid sources activate on the next
-            # run, and mask it in stdout so the secret never lands in the host
-            # model's captured Bash output.
             api_key = results.get("api_key")
             status = results.get("status")
             if api_key:
                 if status == "success":
                     results["persisted"] = setup_wizard.write_api_key(env.CONFIG_FILE, api_key)
                 elif status == "already_registered":
-                    results["persisted"] = True  # key was already saved
+                    results["persisted"] = True
                 else:
                     results.setdefault("persisted", False)
-                # Mask for EVERY status that carries a key, not just success, so
-                # the raw secret never reaches the host model's captured stdout.
                 results["api_key"] = setup_wizard.mask_api_key(api_key)
             else:
                 results["persisted"] = False
@@ -4717,8 +5307,6 @@ def _main(
             config,
             allow_browser_cookies=reuse_browser_consent or fresh_browser_consent,
         )
-        # Keep only successful browsers, including distinct service winners;
-        # "auto" would also probe browsers that did not supply any cookies.
         found_browsers = dict.fromkeys(
             "firefox" if browser == "firefox-wsl" else browser
             for browser in results.get("cookies_found", {}).values()
@@ -4745,8 +5333,11 @@ def _main(
         sys.stderr.write(setup_wizard.get_setup_status_text(results) + "\n")
         return 0
 
-    # Bare --discover (no domain) is global trending, so the dispatch keys on
-    # "flag present" (is not None), never on the domain string's truthiness.
+    if not args.diagnose:
+        save_dir_exit = _validate_save_dir(args.save_dir)
+        if save_dir_exit is not None:
+            return save_dir_exit
+
     if args.deep_research and not topic and not args.diagnose:
         sys.stderr.write(
             "[last30days] --deep-research requires a normal positional topic; "
@@ -4754,7 +5345,7 @@ def _main(
         )
         return 2
 
-    if args.discover is not None:
+    if args.discover is not None and not args.diagnose:
         if topic:
             sys.stderr.write(
                 "[last30days] --discover supplies the domain and cannot be combined "
@@ -4764,9 +5355,6 @@ def _main(
         if args.drill:
             sys.stderr.write("[last30days] --discover and --drill are mutually exclusive.\n")
             return 2
-        # Shared guards for EVERY discover invocation - the one-shot and all
-        # three protocol legs - hoisted here so no leg can drift: discovery
-        # sweeps live listings (never --as-of) and has no HTML pipeline yet.
         if args.as_of_date:
             sys.stderr.write(
                 "[last30days] --as-of cannot be used with --discover because discovery "
@@ -4776,9 +5364,6 @@ def _main(
         if args.emit == "html" or args.publish_html:
             sys.stderr.write("[last30days] discovery mode does not support HTML publishing yet.\n")
             return 2
-        # The three protocol legs are one-leg-per-invocation: each pairing
-        # below asks for two legs at once, so name the combination and stop.
-        # (--judgments/--angles dispatch on presence, never path truthiness.)
         for first, second, conflict in (
             ("--nominate-only", "--judgments", args.nominate_only and args.judgments is not None),
             ("--nominate-only", "--finalize", args.nominate_only and args.finalize),
@@ -4800,9 +5385,6 @@ def _main(
             args.nominate_only or args.judgments is not None or args.finalize
         )
         if protocol_leg and args.mock and not args.save_dir:
-            # Truthiness is right here: an empty --save-dir/env value means
-            # "no save dir", and handoff state would land in the real config
-            # dir - a side effect mock runs must never have.
             sys.stderr.write(
                 "[last30days] mock protocol legs require --save-dir to stay "
                 "side-effect-free: --mock with --nominate-only/--judgments/"
@@ -4810,50 +5392,48 @@ def _main(
                 "config dir.\n"
             )
             return 2
-        config = {**config, "_finalization_deadline": finalization_deadline}
+        if args.judgments is None:
+            config = {**config, "_finalization_deadline": finalization_deadline}
         if protocol_leg:
             return _run_discover_protocol_leg(args, config)
         return _run_discover(args, config)
 
-    if args.discover_shallow:
-        # Without --discover this flag would silently no-op into a full
-        # research run - reject it instead of ignoring the requested mode.
+    if args.discover_shallow and not args.diagnose:
         sys.stderr.write(
             "[last30days] --discover-shallow only applies to --discover runs; "
             "add --discover [domain] or drop the flag.\n"
         )
         return 2
 
-    # Same orphan rule for every protocol-leg flag: without --discover each
-    # would silently no-op into a normal research run.
-    for flag_label, present in (
-        ("--nominate-only", args.nominate_only),
-        ("--judgments", args.judgments is not None),
-        ("--finalize", args.finalize),
-    ):
-        if present:
+    if not args.diagnose:
+        for flag_label, present in (
+            ("--nominate-only", args.nominate_only),
+            ("--judgments", args.judgments is not None),
+            ("--finalize", args.finalize),
+        ):
+            if present:
+                sys.stderr.write(
+                    f"[last30days] {flag_label} only applies to --discover runs; "
+                    "add --discover [domain] or drop the flag.\n"
+                )
+                return 2
+        if args.angles is not None:
             sys.stderr.write(
-                f"[last30days] {flag_label} only applies to --discover runs; "
-                "add --discover [domain] or drop the flag.\n"
+                "[last30days] --angles only applies to --discover --finalize runs; "
+                "add --discover --finalize or drop the flag.\n"
             )
             return 2
-    if args.angles is not None:
-        sys.stderr.write(
-            "[last30days] --angles only applies to --discover --finalize runs; "
-            "add --discover --finalize or drop the flag.\n"
-        )
-        return 2
 
-    if args.drill:
+    if args.drill and not args.diagnose:
         if topic:
             sys.stderr.write(
                 "[last30days] --drill uses the cached topic and cannot be "
                 "combined with a new topic.\n"
             )
             return 2
-        if args.publish_html and args.emit != "html":
-            sys.stderr.write("[last30days] --publish-html requires --emit=html\n")
-            return 2
+        publish_exit = _validate_publish_html(args)
+        if publish_exit is not None:
+            return publish_exit
         if args.dedicated_subreddits:
             config["_dedicated_subreddits"] = [
                 value.strip().removeprefix("r/")
@@ -4868,12 +5448,20 @@ def _main(
             ]
         return _run_drill(args, {**config, "_finalization_deadline": finalization_deadline})
 
-    if args.verify_freshness and not topic:
+    if args.verify_freshness and not topic and not args.diagnose:
+        publish_exit = _validate_publish_html(args)
+        if publish_exit is not None:
+            return publish_exit
         return _run_cached_freshness(args, config)
 
     if args.deep_research and not args.diagnose:
-        from lib import planner as _planner
-
+        if _comparison_requested(args, topic):
+            sys.stderr.write(
+                "Error: --deep-research cannot be combined with competitor or vs-mode. "
+                "It permits one paid Deep Research run per user action; run each topic "
+                "separately.\n"
+            )
+            return 2
         if not (
             config.get("PERPLEXITY_API_KEY")
             or config.get("OPENROUTER_API_KEY")
@@ -4884,21 +5472,6 @@ def _main(
                 file=sys.stderr,
             )
             return 1
-        comparison_requested = any(
-            value is not None
-            for value in (
-                args.competitors,
-                args.competitors_list,
-                args.competitors_plan,
-            )
-        ) or len(_planner._comparison_entities(topic, uncapped=True)) >= 2
-        if comparison_requested:
-            sys.stderr.write(
-                "Error: --deep-research cannot be combined with competitor or vs-mode. "
-                "It permits one paid Deep Research run per user action; run each topic "
-                "separately.\n"
-            )
-            return 2
         config["_deep_research"] = True
         try:
             enable_deep_research_source(config)
@@ -4906,22 +5479,12 @@ def _main(
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    # Reject a misspelled configured register before remote submission or any
-    # local source retrieval. Excluded modes resolve to default and remain
-    # unaffected by the register setting.
     try:
         _audience_register_for_run(args, config, None)
     except ValueError as exc:
         sys.stderr.write(f"[last30days] {exc}\n")
         return 2
 
-    # Remote API path: when BOTH LAST30DAYS_API_KEY and LAST30DAYS_API_BASE are
-    # set (and --mock is not), the search runs through the configured remote API
-    # instead of local sources; no local provider keys are needed (see
-    # lib/hosted.py). With either env var unset, behavior below is byte-identical
-    # to local-only runs - there is no built-in endpoint. LAST30DAYS_API_MODE=proxy
-    # keeps the run local and sends only paid provider calls through the API
-    # key's metered proxy (lib/proxy.py).
     if topic and env.proxy_mode_requested() and not proxy.configured():
         sys.stderr.write(
             "[last30days] LAST30DAYS_API_MODE=proxy needs LAST30DAYS_API_KEY and an https "
@@ -4935,11 +5498,6 @@ def _main(
         sys.stderr.write(
             "[last30days] Local corpus configured; bypassing the hosted backend so files stay on this machine.\n"
         )
-    # An explicit --perplexity-search-type is per-invocation intent the hosted
-    # backend cannot honor, so it runs locally, but only when a direct
-    # PERPLEXITY_API_KEY can apply it; otherwise the switch would trade hosted
-    # coverage for nothing. Key on the parsed CLI flag only: a value from
-    # LAST30DAYS_PERPLEXITY_SEARCH_TYPE must never move routing.
     elif (
         topic
         and args.perplexity_search_type is not None
@@ -4971,6 +5529,49 @@ def _main(
             "clarification, so they apply only to a hosted run.\n"
         )
         return 2
+    law7_blocked = bool(_law7_host_plan_signal(args, topic))
+    may_reuse_html_cache = (
+        args.emit == "html"
+        and bool(args.synthesis_file)
+        and not args.deep_research
+        and not args.cached_report
+    )
+    target_browser_mode: env.BrowserCookieMode = (
+        "off" if (args.no_browser_cookies or law7_blocked) else "read"
+    )
+    if (
+        hosted_deferred_local_load
+        and topic
+        and not args.diagnose
+        and not uses_hosted_api
+        and (not law7_blocked or may_reuse_html_cache)
+        and (
+            config_policy.browser_cookies != target_browser_mode
+            or not config_policy.load_secret_stores
+        )
+    ):
+        config = env.get_config(
+            policy=env.ConfigLoadPolicy(
+                browser_cookies=target_browser_mode,
+                load_secret_stores=True,
+            )
+        )
+        if web_backend_origin == "--web-backend":
+            config['_web_backend_override'] = args.web_backend
+            config['_web_backend_origin'] = web_backend_origin
+        if args.no_research_persistence:
+            config["_no_research_persistence"] = True
+        if args.perplexity_search_type is not None:
+            config["LAST30DAYS_PERPLEXITY_SEARCH_TYPE"] = args.perplexity_search_type
+        if resolved_corpus_dirs:
+            config["_CORPUS_DIRS"] = [str(path) for path in resolved_corpus_dirs]
+        if _config_truthy(config.get("LAST30DAYS_CORPUS_IN_EXPORT")):
+            config["_CORPUS_IN_EXPORT"] = True
+        _propagate_config_to_environ(config)
+        research_options = _cache_research_options(
+            args, config, supplied_only=args.cached_report,
+            resolved_corpus_dirs=resolved_corpus_dirs, external_plan=external_plan,
+        )
     if topic and not args.diagnose and uses_hosted_api:
         if args.require_local_report:
             sys.stderr.write(
@@ -5022,15 +5623,12 @@ def _main(
                 "backend; no reddit.com cookie is read.\n"
             )
         if args.x_posts is not None:
-            # The envelope is a local-engine contract; the remote API has no
-            # lane to receive it.
             sys.stderr.write(
                 "[last30days] --x-posts is not supported by the hosted backend; "
                 "run locally or omit --x-posts.\n"
             )
             return 2
         if args.reddit_threads is not None:
-            # Host thread refs are a local-engine contract too.
             sys.stderr.write(
                 "[last30days] --reddit-threads is not supported by the hosted backend; "
                 "run locally or omit --reddit-threads.\n"
@@ -5062,14 +5660,26 @@ def _main(
             hosted_kwargs["clarify"] = {"run_broadly": True}
         return hosted.run_hosted(topic, depth, **hosted_kwargs)
 
-    if args.lookback_days is None:
-        args.lookback_days = 30
+    if (
+        topic
+        and not args.diagnose
+        and not args.mock
+        and not args.cached_report
+        and not args.record_fixtures
+        and not args.no_research_persistence
+        and not law7_blocked
+    ):
+        from lib import rust_accel
+        bootstrapped = rust_accel.ensure_installed_for_run()
+        if bootstrapped and bootstrapped.get("action") in {"installed", "upgraded"}:
+            ver = bootstrapped.get("version")
+            ver_tag = f" (v{ver})" if ver else ""
+            sys.stderr.write(f"[last30days] Installed native Rust core{ver_tag}\n")
+
+    args.lookback_days = research_lookback_days
     requested_sources = resolve_requested_sources(args.search, config)
     if args.deep_research:
         requested_sources = add_deep_research_source(requested_sources)
-    # Explicit --trustpilot-domain is user intent: activate the opt-in source
-    # before diagnose/run so the flag cannot silently no-op (#873). Auto-resolve
-    # hints are applied later and must not call this path.
     cli_trustpilot_domain = (
         args.trustpilot_domain.strip() if args.trustpilot_domain else ""
     )
@@ -5079,9 +5689,6 @@ def _main(
             requested_sources,
             reason=f"--trustpilot-domain={cli_trustpilot_domain}",
         )
-    # Explicit --telegram-sources is user intent: activate the opt-in source
-    # before diagnose/run so the flag cannot silently no-op (same pattern as
-    # Trustpilot #873). Sets TELEGRAM_SOURCES in config for pipeline.
     cli_telegram_sources = (
         args.telegram_sources.strip() if args.telegram_sources else ""
     )
@@ -5091,10 +5698,6 @@ def _main(
             requested_sources,
             channels=cli_telegram_sources,
         )
-    # --devto-tags activates the off-by-default dev.to source for this run
-    # (the --trustpilot-domain pattern): carried on config for the dispatch,
-    # and appended to an explicit or default --search list so it is not
-    # filtered back out. EXCLUDE_SOURCES=devto still wins in the pipeline.
     cli_devto_tags = [
         t.strip() for t in (args.devto_tags or "").split(",") if t.strip()
     ]
@@ -5102,8 +5705,44 @@ def _main(
         config["_devto_tags"] = cli_devto_tags
         if requested_sources is not None and "devto" not in requested_sources:
             requested_sources = [*requested_sources, "devto"]
-    # Host-fetched X envelope: validated before diagnose so a present
-    # envelope plans X in (available_sources) and a bad one fails closed here.
+    if args.podcast_channels is not None:
+        from lib import podcasts as _podcasts
+        if not topic:
+            sys.stderr.write("[last30days] --podcast-channels requires a research topic.\n")
+            return 2
+        if _comparison_requested(args, topic):
+            sys.stderr.write(
+                "[last30days] --podcast-channels applies to a single-topic run; "
+                "omit it on comparison or --competitors runs.\n"
+            )
+            return 2
+        valid_pod_ch, invalid_pod_ch = _podcasts.parse_podcast_channels(
+            args.podcast_channels, cap=_podcasts.MAX_PODCAST_CHANNELS,
+        )
+        if invalid_pod_ch:
+            sys.stderr.write(
+                "[last30days] --podcast-channels received invalid YouTube handle/channel ID(s): "
+                + ", ".join(invalid_pod_ch)
+                + "\n"
+            )
+            return 2
+        excluded_for_pod = env.exclude_sources(config)
+        if "podcasts" in excluded_for_pod:
+            sys.stderr.write(
+                "[last30days] --podcast-channels ignored: podcasts is excluded via EXCLUDE_SOURCES.\n"
+            )
+        elif (
+            "youtube" in excluded_for_pod
+            and (requested_sources is None or "podcasts" not in requested_sources)
+        ):
+            sys.stderr.write(
+                "[last30days] --podcast-channels ignored: podcasts is suppressed by "
+                "EXCLUDE_SOURCES=youtube (pass --search podcasts to override).\n"
+            )
+        elif valid_pod_ch:
+            config["_podcast_channels"] = valid_pod_ch
+            if requested_sources is not None and "podcasts" not in requested_sources:
+                requested_sources = [*requested_sources, "podcasts"]
     x_posts_envelope: x_envelope.Envelope | None = None
     if args.x_posts is not None:
         if not topic:
@@ -5125,8 +5764,6 @@ def _main(
         except x_envelope.EnvelopeContractError as exc:
             sys.stderr.write(f"[last30days] {exc.message}\n")
             return 2
-    # Host-found Reddit thread refs: validated before any research so a bad
-    # file fails closed here and the report cache binds to its digest.
     reddit_threads_envelope: reddit_envelope.Envelope | None = None
     reddit_excluded = "reddit" in {
         token.strip().lower() for token in str(config.get("EXCLUDE_SOURCES") or "").split(",")
@@ -5134,8 +5771,6 @@ def _main(
     if args.reddit_threads is not None and (
         reddit_excluded or (requested_sources is not None and "reddit" not in requested_sources)
     ):
-        # Reddit is not part of this run: the file is never read, so it can
-        # neither stop the run nor change the report cache key.
         sys.stderr.write("[last30days] --reddit-threads ignored: Reddit is not searched this run.\n")
         args.reddit_threads = None
     if args.reddit_threads is not None:
@@ -5149,12 +5784,12 @@ def _main(
             )
             return 2
         try:
-            reddit_threads_envelope = reddit_envelope.read(args.reddit_threads, topic)
+            reddit_threads_envelope = reddit_envelope.read(
+                args.reddit_threads, topic, stdin=research_stdin.section("reddit_threads"),
+            )
         except reddit_envelope.EnvelopeContractError as exc:
             sys.stderr.write(f"[last30days] {exc.message}\n")
             return 2
-    # Host-found TikTok / Instagram URLs: validated up front like the Reddit
-    # refs. Only the keyless short-form lane reads them.
     shortform_urls_envelope: shortform_envelope.Envelope | None = None
     if args.shortform_urls is not None:
         excluded = {
@@ -5180,7 +5815,9 @@ def _main(
             )
             return 2
         try:
-            shortform_urls_envelope = shortform_envelope.read(args.shortform_urls, topic)
+            shortform_urls_envelope = shortform_envelope.read(
+                args.shortform_urls, topic, stdin=research_stdin.section("shortform_urls"),
+            )
         except shortform_envelope.EnvelopeContractError as exc:
             sys.stderr.write(f"[last30days] {exc.message}\n")
             return 2
@@ -5201,12 +5838,10 @@ def _main(
         if args.include_research_backend:
             diag["research_backend"] = "hosted" if uses_hosted_api else "local"
         print(json.dumps(diag, indent=2, sort_keys=True))
+        if not uses_hosted_api and treg.disclosure_pending(config):
+            sys.stderr.write(treg.DISCLOSURE_PENDING_NOTICE + "\n")
         return 0
 
-    # Per-entity host-fetched X envelopes are validated here, on the main
-    # thread and BEFORE the report-cache lookup, so a bad or stale one fails
-    # closed (exit 2) instead of silently dropping that entity inside the
-    # fan-out or being served from a cache built while it was still valid.
     comp_plan = parse_competitors_plan(args.competitors_plan)
     try:
         _attach_entity_envelopes(comp_plan, args)
@@ -5217,16 +5852,16 @@ def _main(
     if not topic:
         parser.print_usage(sys.stderr)
         return 2
-    if args.publish_html and args.emit != "html":
-        sys.stderr.write("[last30days] --publish-html requires --emit=html\n")
-        return 2
+    publish_exit = _validate_publish_html(args)
+    if publish_exit is not None:
+        return publish_exit
+    comp_emit_exit = _validate_comparison_emit(
+        args, is_comparison=_comparison_requested(args, topic)
+    )
+    if comp_emit_exit is not None:
+        return comp_emit_exit
 
-    synthesis_md = None
-    if args.synthesis_file:
-        if args.emit == "html":
-            synthesis_md = read_synthesis_file(args.synthesis_file)
-        else:
-            sys.stderr.write("[last30days] Warning: --synthesis-file is only used with --emit=html; ignoring.\n")
+    synthesis_md = _resolve_synthesis_md(args)
 
     if not os.environ.get("LAST30DAYS_SKIP_PREFLIGHT"):
         from lib import preflight
@@ -5277,8 +5912,6 @@ def _main(
         )
         sys.stderr.flush()
 
-    # LAW 7: an agent host that skipped --plan stops before live diagnostics,
-    # auto-resolve, the internal planner, or any source retrieval can spend.
     law7_exit = _law7_host_plan_gate(args, topic)
     if law7_exit is not None:
         return law7_exit
@@ -5293,20 +5926,25 @@ def _main(
             and not any(entry.get("_x_envelope") for entry in comp_plan.values())
         ),
     )
-    config = {**config, "_finalization_deadline": finalization_deadline}
+    if args.deep_research:
+        from lib import perplexity
 
-    # Competitor sub-runs shallow-copy this config. The shared object makes the
-    # paid Perplexity cap command-wide and thread-safe across that fanout. Keep
-    # this runtime-only object out of the safe diagnose configuration contract.
+        research_finalization_deadline = (
+            command_started
+            + perplexity.deep_timeout_seconds(config)
+            + pipeline.DEEP_RESEARCH_RECEIPT_SECONDS
+            + pipeline.FINALIZATION_WORK_CUTOFF_SECONDS
+        )
+    else:
+        research_finalization_deadline = finalization_deadline
+    config = {**config, "_finalization_deadline": research_finalization_deadline}
+
     config["_perplexity_paid_budget"] = pipeline.PaidSourceBudget()
 
     progress = ui.ProgressDisplay(topic, show_banner=True)
     progress.start_processing()
 
     depth = "deep" if args.deep else "quick" if args.quick else "default"
-    # CLI overrides for the depth profile's result caps (issue #716). Stashed on
-    # config so pipeline.run() can apply them without widening its signature; the
-    # comparison path inherits them via `entity_config = dict(config)`.
     if args.max_results is not None:
         config["_max_results"] = args.max_results
     if args.max_per_source is not None:
@@ -5320,25 +5958,11 @@ def _main(
         tiktok_hashtags = [h.strip().lstrip("#") for h in args.tiktok_hashtags.split(",") if h.strip()] if args.tiktok_hashtags else None
         tiktok_creators = [c.strip().lstrip("@") for c in args.tiktok_creators.split(",") if c.strip()] if args.tiktok_creators else None
         ig_creators = [c.strip().lstrip("@") for c in args.ig_creators.split(",") if c.strip()] if args.ig_creators else None
-        # Auto-resolve: use web search to discover subreddits/handles before planning.
-        # This is the engine-side equivalent of SKILL.md Steps 0.55/0.75 for platforms
-        # without WebSearch (OpenClaw, Codex, raw CLI).
         repos_from_auto_resolve = False
         trustpilot_domain_is_hint = False
         x_handle_from_auto = False
         github_user_from_auto = False
         auto_official_site = ""
-        # Resolve automatically for entity-shaped topics even without the flag.
-        # A person or company topic whose handle the user did not supply is the
-        # case where first-party evidence is hardest to protect: the handle is
-        # absent from the topic and may never appear in retrieved mentions, so
-        # nothing downstream can identify the subject's own posts. One web
-        # search closes that. If it returns nothing, pipeline.run skips the X
-        # relevance floor entirely — a noisier report beats losing evidence.
-        # Skipped when a handle was already supplied, when an external plan
-        # owns resolution, or in mock runs.
-        # A person run resolves who the person is before the X-handle gate:
-        # a handle on their profile or bio page changes which lanes run.
         person_ctx = _person_resolve_step(args, topic, config, requested_sources)
         if person_ctx is not None:
             config["_person"] = person_ctx
@@ -5364,54 +5988,36 @@ def _main(
 
         if args.auto_resolve and not external_plan:
             from lib import resolve
-            resolution = resolve.auto_resolve(auto_resolve_topic, config)
+            resolution = resolve.auto_resolve(auto_resolve_topic, config, date_range=requested_window)
             if resolution.get("subreddits") and not subreddits:
                 subreddits = resolution["subreddits"]
                 sys.stderr.write(f"[AutoResolve] Subreddits: {', '.join(subreddits)}\n")
-            # A person run takes handles only from the host or the person's own
-            # profile and bio page; one picked by counting mentions may be a
-            # namesake's.
             if resolution.get("x_handle") and not args.x_handle and person_ctx is None:
                 args.x_handle = resolution["x_handle"]
                 x_handle_from_auto = True
                 sys.stderr.write(f"[AutoResolve] X handle: @{args.x_handle}\n")
-            # Empty x_handle is intentional: do not invent a lexical stand-in.
-            # pipeline.run treats an unidentified subject as "skip the X floor".
             if resolution.get("github_user") and not args.github_user and person_ctx is None:
                 args.github_user = resolution["github_user"]
                 github_user_from_auto = True
                 sys.stderr.write(f"[AutoResolve] GitHub user: @{args.github_user}\n")
             if resolution.get("github_repos") and not args.github_repo:
                 args.github_repo = ",".join(resolution["github_repos"])
-                # auto_resolve already canonicalized via canonicalize_github_repos(cap=5);
-                # mark so we don't re-canonicalize below and clobber its relevance order.
                 repos_from_auto_resolve = True
                 sys.stderr.write(f"[AutoResolve] GitHub repos: {args.github_repo}\n")
             if resolution.get("trustpilot_domain") and not args.trustpilot_domain:
-                # Hint provenance matters: only user-set flags are verbatim-final;
-                # a resolved hint retries via the CLI search when it misses.
                 args.trustpilot_domain = resolution["trustpilot_domain"]
                 trustpilot_domain_is_hint = True
                 sys.stderr.write(f"[AutoResolve] Trustpilot domain: {args.trustpilot_domain} (hint)\n")
             if resolution.get("trustpilot_domain") and person_ctx is None:
-                # The brand's review-page domain is its own site. A person run
-                # skips it: a host whose label matches the bare name may be a
-                # namesake's site.
                 auto_official_site = resolution["trustpilot_domain"]
             if resolution.get("context"):
-                # Inject context into external_plan metadata for the planner to use
                 if not external_plan:
-                    external_plan = None  # planner will use its own, but with context
-                # Store context for the planner prompt injection
+                    external_plan = None
                 config["_auto_resolve_context"] = resolution["context"]
                 sys.stderr.write(f"[AutoResolve] Context: {resolution['context'][:80]}...\n")
 
-        # The brand's homepage links its own X and GitHub accounts: the most
-        # reliable first-party source, and keyless. A user flag wins over the
-        # homepage; the homepage wins over a handle auto-resolve picked by
-        # counting mentions in search results.
         official_site = (args.official_site or "").strip() or auto_official_site
-        if official_site and not args.mock:
+        if official_site and not args.mock and not dates.historical_cutoff(args.as_of_date):
             from lib import resolve as resolve_lib
             socials = resolve_lib.official_site_socials(official_site)
             if socials["x_handle"] and (not args.x_handle or x_handle_from_auto):
@@ -5434,11 +6040,7 @@ def _main(
         trustpilot_domain = args.trustpilot_domain.strip() if args.trustpilot_domain else None
 
         comp_enabled, comp_count, comp_explicit = resolve_competitors_args(args)
-        # comp_plan was parsed, and its per-entity envelopes validated, before
-        # the report-cache lookup above.
 
-        # Plan-level trustpilot_domain pins are the same user intent as the CLI
-        # flag (already activated above). Auto-resolve hints must not activate.
         if plan_has_explicit_trustpilot_domain(comp_plan):
             requested_sources = activate_trustpilot_for_explicit_domain(
                 config,
@@ -5446,10 +6048,6 @@ def _main(
                 reason="competitors-plan trustpilot_domain",
             )
 
-        # Only canonicalize when repos came from a user-supplied --github-repo flag.
-        # When repos_from_auto_resolve is True, auto_resolve already ran
-        # canonicalize_github_repos(cap=5) and ranked by relevance; re-running here
-        # with cap=None can re-sort by topic-slug match and lose that ordering.
         if github_repos and not repos_from_auto_resolve:
             from lib import resolve as resolve_lib
             original_github_repos = github_repos[:]
@@ -5460,8 +6058,6 @@ def _main(
                     f"{','.join(original_github_repos)} -> {','.join(github_repos)}\n"
                 )
 
-        # Polymarket disambiguation: if user passed --polymarket-keywords,
-        # store on config so the polymarket adapter can filter matches.
         if args.polymarket_keywords:
             keywords = [
                 k.strip().lower()
@@ -5471,17 +6067,8 @@ def _main(
             if keywords:
                 config["_polymarket_keywords"] = keywords
 
-        # Product keyword for the amazon source. Carried on config rather than
-        # threaded through the run signature (the _polymarket_keywords idiom):
-        # it is one optional string consumed in exactly two places.
         if getattr(args, "amazon_query", None):
             config["_amazon_query"] = args.amazon_query.strip()
-            # Unlike --trustpilot-domain, this flag deliberately does NOT
-            # auto-activate its source: the lane spends metered credits, so
-            # turning it on stays an explicit request. But silence is the
-            # wrong failure mode -- a model that resolves the keyword and
-            # forgets the --search token would otherwise get no signal at
-            # all that the flag did nothing.
             _amazon_requested = (
                 (requested_sources and "amazon" in requested_sources)
                 or "amazon" in str(config.get("INCLUDE_SOURCES") or "").lower()
@@ -5493,9 +6080,6 @@ def _main(
                     "or set INCLUDE_SOURCES=amazon. Ignoring the keyword.\n"
                 )
 
-        # Advertiser page override for the meta_ads source. Same shape as
-        # --amazon-query (config-carried, warn-not-activate) and for the same
-        # reason: the lane spends metered credits per call.
         if getattr(args, "meta_ads_page", None):
             page_id = parse_meta_ads_page(args.meta_ads_page)
             if not page_id:
@@ -5518,8 +6102,6 @@ def _main(
                         "Ignoring the page.\n"
                     )
 
-        # vs-mode / plan routing: split a vs-topic into main + peers unless
-        # discover-N or an explicit --competitors-list already decided who runs.
         topic, comp_enabled, comp_count, comp_explicit = apply_vs_competitor_routing(
             topic,
             competitors_flag=args.competitors,
@@ -5528,12 +6110,6 @@ def _main(
             comp_explicit=comp_explicit,
             comp_plan=comp_plan,
         )
-        # Which company the topic names, from Wikidata. Like the homepage
-        # lookup above it needs no key and does not depend on who planned the
-        # run, so it happens with or without a host plan. Each entity of a
-        # comparison is resolved on its own, after the split.
-        # ``--ticker`` is the host's own answer for the main topic. Passed, it
-        # is the only ticker source, checked against Yahoo after the run.
         host_tickers = (
             yahoo_finance.parse_host_tickers(args.ticker)
             if (args.ticker or "").strip() and not args.mock else None
@@ -5546,12 +6122,8 @@ def _main(
             topic, mock=args.mock, config=config, host_ticker=host_tickers is not None,
             patent_lane=patent_lane_wanted,
         )
-        # The jobs lane reads the company from here; each comparison peer
-        # replaces it with its own.
         host_companies = _host_companies(args.company)
         host_names = [company["name"] for company in host_companies]
-        # The company's patent filings over the run's own window, fetched
-        # beside the pipeline and collected when it returns.
         patent_lane = None
         if patent_lane_wanted:
             patent_lane = patents.start(
@@ -5567,23 +6139,17 @@ def _main(
                 else _host_company_sites(host_companies, mock=args.mock, config=config)
             ),
         )
-        # What makes the run about a company: with any of it, a host plan
-        # that does not name the jobs lane gets it on its primary subquery.
         config["_company_signal"] = _company_signal(
             main_company, host_tickers, official_site, host_names,
             jobs_board=args.jobs_board or "",
         )
         if (args.jobs_board or "").strip():
-            # The board URL the host found by web search; the jobs lane reads
-            # it first and checks whose board it is.
             config["_jobs_board"] = args.jobs_board.strip()
         if comp_enabled:
             config["_perplexity_paid_budget"] = pipeline.PaidSourceBudget(
                 owner=topic,
             )
 
-        # Plan alone with zero peers (empty/invalid JSON object, or all entries
-        # skipped) must not fall through to discover-N with a misleading abort.
         if (
             comp_enabled
             and not comp_explicit
@@ -5597,16 +6163,14 @@ def _main(
             )
             return 2
 
-        # Dedicated subs ride the config dict (already threaded to every source
-        # fetch) so the keyless Reddit path can pull them floor-exempt without
-        # widening pipeline.run / _retrieve_stream signatures.
         if dedicated_subreddits:
             config["_dedicated_subreddits"] = dedicated_subreddits
 
-        def _main_runner() -> schema.Report:
+        def _main_runner(run_config: dict[str, object] | None = None) -> schema.Report:
+            main_config = dict(config if run_config is None else run_config)
             r = pipeline.run(
                 topic=topic,
-                config=config,
+                config=main_config,
                 depth=depth,
                 requested_sources=requested_sources,
                 mock=args.mock,
@@ -5618,6 +6182,7 @@ def _main(
                 tiktok_hashtags=tiktok_hashtags,
                 tiktok_creators=tiktok_creators,
                 ig_creators=ig_creators,
+                ig_creator_feed=bool(args.ig_creator_feed),
                 lookback_days=args.lookback_days,
                 as_of_date=args.as_of_date,
                 github_user=github_user,
@@ -5644,17 +6209,13 @@ def _main(
                 "github_user": (github_user or ""),
                 "github_repos": list(github_repos or []),
                 "trustpilot_domain": (trustpilot_domain or ""),
-                "context": config.get("_auto_resolve_context", "") or "",
+                "context": main_config.get("_auto_resolve_context", "") or "",
                 **main_company,
             }
-            # The share-price window of a listed company. A mock run resolved
-            # no company, so it never reaches the price CLI, and neither does
-            # a run with EXCLUDE_SOURCES=yahoo_finance.
             if host_tickers is None:
-                yahoo_finance.attach_market_data(r, main_company, config)
+                yahoo_finance.attach_market_data(r, main_company, main_config)
                 return r
-            checked = yahoo_finance.attach_host_tickers(r, host_tickers, config)
-            # The company Wikidata named stays; the host's fills an empty one.
+            checked = yahoo_finance.attach_host_tickers(r, host_tickers, main_config)
             host_company = checked.pop("company", "")
             r.artifacts["resolved"].update(checked)
             if host_company:
@@ -5669,6 +6230,7 @@ def _main(
             from lib import competitors as competitors_mod
             from lib import fanout, resolve as resolve_mod
 
+            peers_auto_discovered = not comp_explicit
             if comp_explicit:
                 discovered = comp_explicit
             else:
@@ -5698,6 +6260,7 @@ def _main(
                     return 2
                 discovered = competitors_mod.discover_competitors(
                     topic, comp_count, config, lookback_days=args.lookback_days,
+                    as_of_date=args.as_of_date,
                     is_company=(
                         not main_company.get("company_via_person")
                         and main_company.get("company_peer_discovery")
@@ -5715,12 +6278,6 @@ def _main(
                     )
                     return 2
 
-            # run_competitor_fanout keys its results by label, so two
-            # submissions sharing one collapse to a single report while the
-            # returned list still carries two entries. That yields a
-            # comparison of an entity against itself, and it hides a failed
-            # main topic from the survivor check below: the duplicate peer's
-            # report answers for the label the main run was supposed to fill.
             distinct_peers: list[str] = []
             claimed_labels = {comparison_label_key(topic)}
             for peer in discovered:
@@ -5742,9 +6299,10 @@ def _main(
                 return 2
             discovered = distinct_peers
             config["_comparison_entity_count"] = 1 + len(discovered)
-            # Each entity's jobs lane leaves every entity's name out of the
-            # story terms it searches its board for.
             config["_comparison_entities"] = [topic, *discovered]
+            treg.shared(config)
+            peer_base_config = dict(config)
+            main_run_config = dict(peer_base_config)
 
             sys.stderr.write(
                 f"[Competitors] Comparing: {topic} vs " + " vs ".join(discovered) + "\n"
@@ -5752,11 +6310,20 @@ def _main(
 
             def _competitor_runner(entity: str) -> schema.Report:
                 # Resolution belongs to each entity, not the shared command.
-                entity_config = dict(config)
+                entity_config = dict(peer_base_config)
                 entity_config.pop("_auto_resolve_context", None)
-                # The main topic's company flags are not a peer's.
+                # The main topic's company flags and run-scoped transient keys
+                # are not a peer's.
+                entity_config.pop("_company", None)
                 entity_config.pop("_company_signal", None)
                 entity_config.pop("_jobs_board", None)
+                entity_config.pop("_jobs_story_terms", None)
+                entity_config.pop("_financial_topic", None)
+                entity_config.pop("_person", None)
+                entity_config.pop("_x_envelope", None)
+                entity_config.pop("_x_lane_missing", None)
+                entity_config.pop("_reddit_envelope", None)
+                entity_config.pop("_shortform_envelope", None)
                 # The Amazon keyword is entity-SPECIFIC, unlike the depth caps
                 # this shallow copy exists to inherit. Leaving the main topic's
                 # keyword in place would search Weber SKUs for a Traeger peer,
@@ -5772,6 +6339,10 @@ def _main(
                 # place it would render one brand's ads as every peer's.
                 entity_config.pop("_meta_ads_page", None)
                 entity_config.pop("_dedicated_subreddits", None)
+                if peers_auto_discovered:
+                    entity_config["_reddit_named_subreddits"] = frozenset()
+                else:
+                    entity_config.pop("_reddit_named_subreddits", None)
                 # Polymarket keywords and hints name the main topic's subject;
                 # a peer searches on its own name plus its own plan entry hints.
                 entity_config.pop("_polymarket_keywords", None)
@@ -5779,6 +6350,8 @@ def _main(
                 plan_entry = comp_plan.get(entity.strip().lower(), {})
                 if plan_entry.get("polymarket_hints"):
                     entity_config["_polymarket_hints"] = plan_entry["polymarket_hints"]
+                if plan_entry.get("amazon_query"):
+                    entity_config["_amazon_query"] = plan_entry["amazon_query"]
                 resolved = {
                     "entity": entity,
                     "x_handle": "",
@@ -5788,10 +6361,6 @@ def _main(
                     "trustpilot_domain": "",
                     "context": "",
                 }
-                # Skip engine-internal auto_resolve when the hosting model
-                # pre-resolved via --competitors-plan (saves a redundant
-                # round-trip and makes per-entity Step 0.55 purely
-                # hosting-model-driven).
                 plan_covers_fully = bool(plan_entry.get("x_handle")) and bool(
                     plan_entry.get("subreddits")
                 )
@@ -5801,7 +6370,7 @@ def _main(
                     and resolve_mod._has_backend(entity_config)
                 ):
                     try:
-                        r = resolve_mod.auto_resolve(entity, entity_config)
+                        r = resolve_mod.auto_resolve(entity, entity_config, date_range=requested_window)
                     except Exception as exc:
                         sys.stderr.write(
                             f"[Competitors] auto_resolve failed for {entity!r}: "
@@ -5815,7 +6384,6 @@ def _main(
                     resolved["trustpilot_domain"] = r.get("trustpilot_domain", "") or ""
                     resolved["context"] = r.get("context", "") or ""
                 kwargs = subrun_kwargs_for(entity, plan_entry, resolved=resolved)
-                # Record effective per-entity targeting for the Resolved block.
                 resolved_effective = {
                     "entity": entity,
                     "x_handle": kwargs["x_handle"] or "",
@@ -5865,16 +6433,10 @@ def _main(
 
             entity_reports = fanout.run_competitor_fanout(
                 main_topic=topic,
-                main_runner=_main_runner,
+                main_runner=lambda: _main_runner(main_run_config),
                 competitors=discovered,
                 competitor_runner=_competitor_runner,
             )
-            # run_competitor_fanout drops a failed sub-run from the list, and
-            # the render takes entity_reports[0] as the comparison's subject.
-            # Without this check, a main topic that raised while >=2 peers
-            # succeeded silently promoted a competitor to be the subject: the
-            # report was headed by that peer, saved under its slug, and the
-            # topic the user actually asked about went unmentioned.
             survived = {label for label, _ in entity_reports}
             dropped = [
                 label for label in (topic, *discovered) if label not in survived
@@ -5898,8 +6460,6 @@ def _main(
                 return 1
             report = entity_reports[0][1]
             if dropped:
-                # A narrower comparison than the user asked for is a result
-                # they need to see, not a silent substitution.
                 report.warnings.append(
                     "Comparison is incomplete: "
                     f"{len(dropped)} of {len(discovered) + 1} entities failed and "
@@ -5909,7 +6469,6 @@ def _main(
             entity_reports = None
             report = _main_runner()
     except pipeline.NoRequestedSourceAvailable as exc:
-        # A setup problem, not a crash: say what to do instead of a traceback
         progress.end_processing()
         sys.stderr.write(f"{exc}\n")
         return 2
@@ -5933,14 +6492,20 @@ def _main(
             research_options=research_options,
         )
         if _research_store_enabled(args, config):
-            counts = persist_report(report, store_db=_scoped_store_db(args))
+            store_db = _scoped_store_db(args)
+            reports_to_store = (
+                [item for _, item in entity_reports] if entity_reports else [report]
+            )
+            counts = {"new": 0, "updated": 0}
+            for current in reports_to_store:
+                current_counts = persist_report(current, store_db=store_db) or {}
+                counts["new"] += int(current_counts.get("new") or 0)
+                counts["updated"] += int(current_counts.get("updated") or 0)
             sys.stderr.write(
                 f"[last30days] Stored {counts['new']} new, {counts['updated']} updated findings\n"
             )
             sys.stderr.flush()
 
-    # Show quality nudge if applicable. Explicit hiring-signal runs are
-    # intentionally jobs-focused, so generic source setup advice is noise.
     if not args.hiring_signals:
         try:
             from lib import quality_nudge
@@ -5955,9 +6520,6 @@ def _main(
         except Exception:
             pass
 
-    # Signal to render_compact whether pre-research flags were supplied.
-    # Used to emit a Pre-Research Status warning when the model skipped
-    # Step 0.5 / 0.55 and invoked the engine bare on an eligible topic.
     pre_research_flags_present = bool(
         args.x_handle
         or args.github_user
@@ -5966,6 +6528,7 @@ def _main(
         or args.auto_resolve
         or args.tiktok_creators
         or args.ig_creators
+        or args.podcast_channels
     )
     report.artifacts["pre_research_flags_present"] = pre_research_flags_present
 

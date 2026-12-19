@@ -36,7 +36,11 @@ _BASE_URL = "https://dripstack.xyz"
 _SEARCH_URL = f"{_BASE_URL}/api/v1/search"
 _UA = "Mozilla/5.0 (last30days dripstack source)"
 
-# Depth controls how many results we request per subquery.
+# Tweets are indexed under a ``twitter-<handle>`` publication with the numeric
+# status id as the post slug. That publication slug is not a hostname.
+_TWEET_PUBLICATION = re.compile(r"twitter-([A-Za-z0-9_]{1,15})")
+_TWEET_ID = re.compile(r"[0-9]+")
+
 _DEPTH_LIMITS = {"quick": 5, "default": 10, "deep": 20}
 
 
@@ -49,8 +53,6 @@ def _log(msg: str) -> None:
 
 
 def _get_json(url: str, timeout: int = 20) -> dict[str, Any]:
-    # All engine traffic goes through the shared lib/http.py choke point so
-    # capture/replay, fixtures, and failure taxonomy apply to this source too.
     return http.get(url, headers={"User-Agent": _UA}, timeout=timeout, retries=2)
 
 
@@ -128,38 +130,33 @@ def parse_dripstack_response(
         post_slug = (item.get("slug") or "").strip()
         published_at = (item.get("publishedAt") or "")[:10] or None
 
-        # Build the article URL. For Substack-hosted publications the slug is
-        # the full hostname (e.g. "newsletter.doomberg.com") and the post slug
-        # is the path segment. For other domains the same pattern applies.
-        if pub_slug and post_slug:
+        tweet = _TWEET_PUBLICATION.fullmatch(pub_slug)
+        if tweet and _TWEET_ID.fullmatch(post_slug):
+            url = f"https://x.com/{tweet.group(1)}/status/{post_slug}"
+        elif pub_slug and post_slug:
             url = f"https://{pub_slug}/{post_slug}"
         else:
             url = ""
 
-        # Normalize DripStack's 0-100 relevanceScore to 0-1 for the engine.
         raw_score = item.get("relevanceScore", 0)
         try:
             relevance = round(min(1.0, max(0.0, float(raw_score) / 100.0)), 2)
         except (TypeError, ValueError):
             relevance = 0.5
 
-        # Build a human-readable why_relevant from the whyMatched array.
         why_parts = item.get("whyMatched") or []
-        # Filter out internal RRF details; keep the useful match explanations.
         why_clean = [
             w for w in why_parts
             if "RRF" not in w and "Hybrid" not in w
         ]
         why_relevant = "; ".join(why_clean) if why_clean else f"DripStack newsletter match for: {query}"
 
-        # The body feeds rerank and synthesis. Use subtitle (the article
-        # summary/lede) as the primary content, falling back to snippet.
         body = subtitle or snippet_text or title
 
-        # Publication name as author — gives attribution credit to the
-        # newsletter/analyst who wrote it (e.g. "SemiAnalysis", "Bloomberg").
-        # Use the slug as a readable fallback.
-        author = pub_slug.replace(".substack.com", "").replace(".com", "")
+        if tweet:
+            author = tweet.group(1)
+        else:
+            author = pub_slug.replace(".substack.com", "").replace(".com", "")
 
         parsed.append({
             "id": f"DS{i + 1}",
@@ -182,11 +179,6 @@ def parse_dripstack_response(
         })
     return parsed
 
-
-# --------------------------------------------------------------------------- #
-# Standalone CLI                                                               #
-#   python3 dripstack.py "AI capex risk"                                      #
-# --------------------------------------------------------------------------- #
 
 if __name__ == "__main__":
     topic = " ".join(sys.argv[1:]) or "AI capex"
