@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,7 +93,6 @@ V2_SOURCE_KEYS = [
 
 
 def build_ranked_items(report: dict[str, Any], limit: int) -> list[dict[str, Any]]:
-    # v3 format: ranked_candidates list
     if report.get("ranked_candidates"):
         ranked = []
         for row in report["ranked_candidates"][:limit]:
@@ -108,7 +108,6 @@ def build_ranked_items(report: dict[str, Any], limit: int) -> list[dict[str, Any
             })
         return ranked
 
-    # v2 format: per-source lists (reddit, x, youtube, etc.)
     all_items = []
     for source_key, text_field in V2_SOURCE_KEYS:
         for item in report.get(source_key) or []:
@@ -316,8 +315,6 @@ def create_eval_env(load_credentials: bool = True) -> dict[str, str]:
         "PYTHONUTF8": "1",
         "LAST30DAYS_CONFIG_DIR": "",
     }
-    # Without load_credentials there is no config load at all, so no .env
-    # read and no Keychain lookup; only keys already in the process env pass.
     config = envlib.get_config() if load_credentials else {}
     for key in EVAL_CREDENTIAL_ENV_KEYS:
         value = os.environ.get(key) or config.get(key)
@@ -326,10 +323,6 @@ def create_eval_env(load_credentials: bool = True) -> dict[str, str]:
     return passthrough
 
 
-# --reddit-coverage measures the keyless Reddit floor only, so runs stay
-# comparable across machines and users: no ScrapeCreators key, no Keychain
-# key, no logged-in Reddit session (its consent off and every browser read
-# vetoed), and no host --reddit-threads envelope.
 REDDIT_COVERAGE_DROPPED_ENV = ("SCRAPECREATORS_API_KEY", "REDDIT_SESSION_COOKIE")
 REDDIT_COVERAGE_ENV = {
     "REDDIT_BROWSER_CONSENT": "false",
@@ -339,9 +332,6 @@ REDDIT_COVERAGE_ENV = {
 REDDIT_COVERAGE_SEARCH = "reddit"
 NO_BASELINE = ("", "none")
 
-# Run inside the candidate tree's scripts dir: the same title check judges
-# baseline and candidate output, so an engine without a topic bar is not
-# credited for the threads it kept. Reads {"topic", "titles"} on stdin.
 _TITLE_JUDGE_SNIPPET = (
     "import json, sys\n"
     "from lib import rerank\n"
@@ -556,16 +546,42 @@ def run_reddit_coverage(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+_RESERVED_ADMIN_COMMANDS = frozenset({
+    "setup",
+    "doctor",
+    "library",
+    "queue",
+    "watchlist",
+    "watch",
+    "brief",
+    "briefing",
+    "briefs",
+    "diagnose",
+    "preflight",
+    "update",
+    "uninstall",
+    "help",
+    "version",
+})
+
+
 def run_last30days(repo_dir: Path, topic: str, *, search: str, timeout_seconds: int, quick: bool, mock: bool, env: dict[str, str]) -> dict[str, Any]:
     engine = repo_dir / "skills" / "last30days" / "scripts" / "last30days.py"
     if not engine.exists():
         engine = repo_dir / "scripts" / "last30days.py"
-    cmd = [sys.executable, str(engine), topic, "--emit=json"]
-    # Current engines default to the stable agent export, while older revisions
-    # used by the evaluator implicitly emit the raw report and do not recognize
-    # --json-profile. Request raw explicitly whenever the checked-out engine
-    # supports the selector.
-    if not engine.exists() or "--json-profile" in engine.read_text(encoding="utf-8"):
+    engine_text = engine.read_text(encoding="utf-8") if engine.exists() else None
+    supports_research_only = engine_text is None or "--research-only" in engine_text
+    if not supports_research_only:
+        tokens = str(topic or "").strip().split()
+        if tokens and tokens[0].lower() in _RESERVED_ADMIN_COMMANDS:
+            raise ValueError(
+                f"Refusing to run reserved command topic {topic!r} against "
+                f"{repo_dir.name} without --research-only support."
+            )
+    cmd = [sys.executable, str(engine), "--emit=json"]
+    if supports_research_only:
+        cmd.append("--research-only")
+    if engine_text is None or "--json-profile" in engine_text:
         cmd.append("--json-profile=raw")
     if search:
         cmd.extend(["--search", search])
@@ -573,6 +589,7 @@ def run_last30days(repo_dir: Path, topic: str, *, search: str, timeout_seconds: 
         cmd.append("--quick")
     if mock:
         cmd.append("--mock")
+    cmd.extend(["--", topic])
     result = subprocess.run(
         cmd,
         cwd=repo_dir,
@@ -585,9 +602,6 @@ def run_last30days(repo_dir: Path, topic: str, *, search: str, timeout_seconds: 
     if result.returncode != 0:
         raise RuntimeError(f"{repo_dir.name} failed for '{topic}' with exit {result.returncode}\n{result.stderr.strip()}")
     payload = json.loads(result.stdout)
-    # Shape guard: the evaluator compares raw Report fields. If the engine
-    # emitted the agent profile anyway (flag detection missed a future
-    # spelling), fail loudly instead of scoring empty ranked_candidates.
     if "schema_version" in payload and "ranked_candidates" not in payload:
         raise RuntimeError(
             f"{repo_dir.name} emitted the agent JSON profile; the evaluator "
@@ -597,14 +611,33 @@ def run_last30days(repo_dir: Path, topic: str, *, search: str, timeout_seconds: 
 
 
 def create_worktree(rev: str) -> Path:
-    worktree_dir = Path(tempfile.mkdtemp(prefix="last30days-eval-"))
-    subprocess.run(
-        ["git", "worktree", "add", "--detach", str(worktree_dir), rev],
+    if not isinstance(rev, str) or not rev.strip() or rev != rev.strip():
+        raise ValueError(f"Invalid git revision: {rev!r}")
+    if rev.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rev):
+        raise ValueError(f"Invalid git revision: {rev!r}")
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,
         text=True,
     )
+    commit_sha = resolved.stdout.strip()
+    if not commit_sha or commit_sha.startswith("-"):
+        raise ValueError(f"Could not resolve git revision to a commit: {rev!r}")
+    worktree_dir = Path(tempfile.mkdtemp(prefix="last30days-eval-"))
+    try:
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(worktree_dir), commit_sha],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except BaseException:
+        remove_worktree(worktree_dir)
+        shutil.rmtree(worktree_dir, ignore_errors=True)
+        raise
     return worktree_dir
 
 

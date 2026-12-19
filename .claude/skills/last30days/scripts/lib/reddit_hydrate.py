@@ -52,7 +52,6 @@ from .reddit_refs import (
 SessionHydrator = Callable[[list[ThreadRef]], Mapping[str, dict]]
 
 COMMENTS_PER_THREAD = 10
-# Order the served-path detail names its paths in.
 _PATH_ORDER = ("session", "host", "web", "listing", "arctic", "sc")
 
 
@@ -68,11 +67,9 @@ class Hydration:
     items: list[dict]
     detail: str
     arctic_state: str
-    # Archive comment-tree requests this call: trees attached, and requests
-    # that failed (an empty tree is neither).
     comment_fills: int = 0
     comment_failures: int = 0
-    comment_throttles: int = 0  # failures that were a 422/429 slow-down
+    comment_throttles: int = 0
 
 
 def _log(msg: str) -> None:
@@ -108,13 +105,20 @@ def _merge_refs(refs: Iterable[ThreadRef]) -> dict[str, ThreadRef]:
                 post_id=ref.post_id, url=ref.url, subreddit=ref.subreddit,
                 provenance=set(ref.provenance), matched_comment=ref.matched_comment,
                 title=ref.title, date=ref.date,
+                matched_comment_verified=ref.matched_comment_verified,
             )
             continue
         current.provenance |= ref.provenance
         current.subreddit = current.subreddit or ref.subreddit
         current.title = current.title or ref.title
         current.date = current.date or ref.date
-        current.matched_comment = current.matched_comment or ref.matched_comment
+        if current.matched_comment is None and ref.matched_comment is not None:
+            current.matched_comment = ref.matched_comment
+            current.matched_comment_verified = ref.matched_comment_verified
+        elif current.matched_comment is not None and ref.matched_comment is not None:
+            current.matched_comment_verified = (
+                current.matched_comment_verified or ref.matched_comment_verified
+            )
         if ref.subreddit and "/r/" not in current.url:
             current.url = ref.url
     return by_id
@@ -169,20 +173,18 @@ def _stamp_uploader(post: dict) -> None:
 
     Set while the post author is still on the item; the normalized item drops it.
     """
-    author = str(post.get("author") or "").strip().lower()
+    author = str(post.get("author") or "").strip().lower().removeprefix("/").removeprefix("u/")
     if not author or author in ("[deleted]", "[removed]"):
         return
     for comment in post.get("top_comments") or []:
         if isinstance(comment, dict) and not isinstance(comment.get("is_uploader"), bool):
-            name = str(comment.get("author") or "").strip().lower()
-            if name:
+            name = str(comment.get("author") or "").strip().lower().removeprefix("/").removeprefix("u/")
+            if name and name not in ("[deleted]", "[removed]"):
                 comment["is_uploader"] = name == author
 
 
 def _finish(post: dict, ref: ThreadRef, topic: str) -> dict:
     """Canonical URL, subreddit, provenance and topic relevance on one item."""
-    # The subreddit Reddit or the archive reported is authoritative; a ref's
-    # URL (a host-supplied one included) can name the wrong community.
     subreddit = str(post.get("subreddit") or "") or ref.subreddit
     canon = canonical_thread(
         f"https://www.reddit.com/r/{subreddit}/comments/{ref.post_id}/" if subreddit else ref.post_id
@@ -192,7 +194,12 @@ def _finish(post: dict, ref: ThreadRef, topic: str) -> dict:
     post.setdefault("metadata", {})["post_id"] = ref.post_id
     post["provenance"] = sorted(ref.provenance)
     matched = ref.matched_comment
-    if matched is not None and matched.created_utc:
+    engagement_source = post.get("engagement_source")
+    is_archive_or_unhydrated = engagement_source in (ARCTIC, ARCTIC_PENDING, UNKNOWN)
+    allow_matched = ref.matched_comment_verified or (
+        not is_archive_or_unhydrated and "session" not in ref.provenance
+    )
+    if matched is not None and matched.created_utc and allow_matched:
         from . import dates
 
         post["matched_comment"] = {
@@ -268,10 +275,17 @@ def _attach_comments(
         if end - time.monotonic() < 1:
             _log("comment budget spent; remaining threads keep no comments")
             break
-        rows = reddit_arctic.fetch_comment_tree(item["metadata"]["post_id"], deadline=end)
+        pid = item["metadata"]["post_id"]
+        if reddit_arctic.fetch_comment_tree is getattr(reddit_arctic, "_ORIG_FETCH_COMMENT_TREE", None):
+            rows, was_throttled = reddit_arctic._fetch_comment_tree_with_status(pid, deadline=end)
+        else:
+            if "last_tree_throttled" not in vars(reddit_arctic):
+                reddit_arctic._set_thread_tree_throttled(False)
+            rows = reddit_arctic.fetch_comment_tree(pid, deadline=end)
+            was_throttled = bool(getattr(reddit_arctic, "last_tree_throttled", False))
         if rows is None:
             failed += 1
-            throttled += bool(getattr(reddit_arctic, "last_tree_throttled", False))
+            throttled += bool(was_throttled)
             if failed >= 2 and not filled:
                 _log("archive comments failing; remaining threads keep no comments")
                 break
@@ -314,11 +328,28 @@ def on_topic_count(items: Iterable[dict], topic: str) -> int:
     return sum(names_topic(str(item.get("title") or ""), topic) for item in items)
 
 
+def _effective_score_rank(post: dict) -> int:
+    """Rank a post's score trustworthiness.
+
+    An explicit ``engagement_source`` (including ``LIVE`` with a measured 0)
+    uses ``score_rank``. An unlabeled dict with a placeholder 0/None score
+    ranks as ``UNKNOWN`` so missing votes never overwrite measured scores.
+    """
+    source = post.get("engagement_source")
+    if source:
+        return score_rank(source)
+    engagement = post.get("engagement") or {}
+    score = engagement.get("score") if engagement.get("score") is not None else post.get("score")
+    if _is_number(score) and score != 0:
+        return score_rank(LIVE)
+    return score_rank(UNKNOWN)
+
+
 def merge_post(existing: dict, incoming: dict) -> None:
     """Fold another layer's copy of a thread into ``existing``, field by field."""
     mine = existing.setdefault("engagement", {})
     theirs = incoming.get("engagement") or {}
-    if score_rank(incoming.get("engagement_source")) > score_rank(existing.get("engagement_source")):
+    if _effective_score_rank(incoming) > _effective_score_rank(existing):
         mine["score"] = theirs.get("score")
         existing["score"] = theirs.get("score")
         existing["engagement_source"] = incoming.get("engagement_source") or LIVE
@@ -409,13 +440,11 @@ def hydrate(
     if session_hydrator is not None and by_id:
         try:
             got = session_hydrator(list(by_id.values())) or {}
-        except Exception as exc:  # a session failure must not stop the free chain
+        except Exception as exc:
             _log(f"session hydration failed: {type(exc).__name__}: {exc}")
             got = {}
         for pid, post in got.items():
             if pid in by_id and isinstance(post, dict) and post.get("_drop"):
-                # The session's privacy rules or a thread 403 exclude it:
-                # no other hydrator may bring it back.
                 del by_id[pid]
                 dropped += 1
                 continue
@@ -430,7 +459,6 @@ def hydrate(
 
     missing = [pid for pid in by_id if pid not in posts]
     arctic_state = "unused"
-    # An archive already throttled or down this run is not asked again.
     from . import reddit_health
 
     skipped = reddit_health.skip_reason("arctic") if missing else None
@@ -442,6 +470,12 @@ def hydrate(
         for pid, post in found.items():
             if pid in by_id:
                 label_archive_post(post, now)
+                ref = by_id[pid]
+                actual_sub = str(post.get("subreddit") or "").strip().lower()
+                ref_sub = str(ref.subreddit or "").strip().lower()
+                if ref.matched_comment is not None and (not actual_sub or actual_sub != ref_sub):
+                    ref.matched_comment_verified = False
+                    ref.matched_comment = None
                 posts[pid] = post
         if found:
             served.add("arctic")
@@ -449,9 +483,6 @@ def hydrate(
         if unfilled:
             _log(f"{unfilled} of {len(missing)} threads kept search-result data only (arctic {arctic_state})")
 
-    # A thread only the logged-in session found, that neither the session's
-    # thread JSON nor the public archive filled, may be from a community a
-    # logged-out reader cannot see: it is not shown on search-result data.
     session_only = [
         pid for pid, ref in by_id.items() if pid not in posts and ref.provenance == {"session"}
     ]
@@ -478,7 +509,7 @@ def hydrate(
         if on_topic < max(sc_min_items, 1):
             try:
                 sc_items = list(sc_fetch() or [])
-            except Exception as exc:  # the backup must never break the free result
+            except Exception as exc:
                 _log(f"ScrapeCreators backup failed: {type(exc).__name__}: {exc}")
                 sc_items = []
             if _merge_sc(items, sc_items, topic, from_date, to_date):

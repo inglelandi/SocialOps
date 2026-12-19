@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 from . import html_render, library
 
@@ -49,7 +49,7 @@ class CapturedBrief:
 class SaveResult:
     """Outcome of persisting a captured finished brief."""
 
-    status: str  # "saved" | "duplicate"
+    status: Literal["saved", "duplicate"]
     path: Path
     brief: CapturedBrief
 
@@ -79,7 +79,6 @@ def _topic_from_raw_footer(body: str) -> tuple[str, str]:
     if not raw_str:
         return "", ""
     raw_path = Path(raw_str).expanduser()
-    # Read only the header of an existing local raw report to recover exact topic text.
     try:
         if raw_path.is_file():
             with raw_path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -91,7 +90,6 @@ def _topic_from_raw_footer(body: str) -> tuple[str, str]:
                     return full_topic, library.slugify(full_topic)
     except OSError:
         pass
-    # Fallback when the raw file is gone: recover full slug from its filename stem.
     stem_match = _RAW_STEM_PREFIX.match(raw_path.stem)
     if stem_match:
         recovered_slug = library.slugify(stem_match.group(1))
@@ -198,9 +196,6 @@ def extract_finished_brief(
         fallback_date=fallback_date,
     )
 
-    # Carry the complete topic in an HTML comment whenever the badge truncated
-    # or omitted it, so library scanning and raw-report supersession match the
-    # full query identity instead of a 60-char prefix.
     badge_topic_only, _ = library._parse_badge_line(badge_line)
     if topic and topic != badge_topic_only:
         final_content = normalize_brief_text(
@@ -253,13 +248,21 @@ def save_finished_brief(brief: CapturedBrief, save_dir: Path | str) -> SaveResul
     finished_dir = base_dir / FINISHED_SUBDIR
     _ensure_finished_dir(finished_dir, private=brief.is_private)
 
-    stem_prefix = f"{brief.slug}-{brief.published_date.isoformat()}"
+    stem_prefix = f"{library.filename_slug(brief.slug)}-{brief.published_date.isoformat()}"
     candidates = [finished_dir / f"{stem_prefix}.md"]
     candidates.extend(finished_dir / f"{stem_prefix}-{idx}.md" for idx in range(2, 100))
+    legacy_prefix = f"{brief.slug}-{brief.published_date.isoformat()}"
+    legacy = []
+    if legacy_prefix != stem_prefix:
+        legacy = [finished_dir / f"{legacy_prefix}.md"]
+        legacy.extend(finished_dir / f"{legacy_prefix}-{idx}.md" for idx in range(2, 100))
 
     with _finished_dir_lock(finished_dir):
-        for existing in candidates:
-            if not existing.exists():
+        for existing in [*legacy, *candidates]:
+            try:
+                if not existing.exists():
+                    continue
+            except OSError:
                 continue
             try:
                 existing_text = existing.read_text(encoding="utf-8")
