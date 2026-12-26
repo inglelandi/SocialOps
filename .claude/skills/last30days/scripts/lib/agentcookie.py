@@ -37,17 +37,8 @@ AGENTCOOKIE_BIN = "agentcookie"
 X_COOKIE_DOMAIN = ".x.com"
 X_COOKIE_NAMES = ("auth_token", "ct0")
 
-# agentcookie writes its config (including its role: "source" or "sink") here.
-# A SINK receives cookies delivered from another machine; on Darwin, a sink is
-# an "extra host" that gets the extra cookie lookups even though it is not a
-# Mac mini. Reading this file is a plain filesystem read — NEVER a subprocess —
-# so a MacBook (source/unknown role) never spawns agentcookie just to be
-# classified (see the AE8 no-subprocess contract). Override the path for tests
-# or non-default installs with AGENTCOOKIE_CONFIG.
 _DEFAULT_CONFIG_PATH = Path.home() / ".config" / "agentcookie" / "config.json"
 
-# The sidecar read shells out to another process; keep it bounded so a hung
-# agentcookie never stalls config loading.
 _TIMEOUT_SECONDS = 10
 
 
@@ -55,27 +46,56 @@ def _log(msg: str) -> None:
     log.source_log("agentcookie", msg, tty_only=False)
 
 
+def _has_pinned_browser_selection(from_browser: Any) -> bool:
+    """True when FROM_BROWSER pins specific browser(s) rather than unset/'auto'/'off'."""
+    value = str(from_browser or "").strip().lower()
+    return bool(value) and value not in {"auto", "off"}
+
+
 def is_disabled(config: Optional[Dict[str, Any]] = None) -> bool:
-    """True when sidecar consent is absent or explicitly refused."""
+    """True when sidecar consent is absent, explicitly refused, or bypassed by a browser pin."""
     from . import env
 
-    consent_config = config if config is not None else {
+    env_consent = {
         name: env.read_secret_env(name)
         for name in ("BROWSER_CONSENT", "FROM_BROWSER")
     }
-    if env.cookie_access_denied(consent_config):
+    if env.cookie_access_denied(env_consent):
         return True
-    raw = ""
-    if config is not None:
-        raw = config.get("AGENTCOOKIE") or ""
-    if not raw:
-        raw = env.read_secret_env("AGENTCOOKIE") or ""
-    setting = str(raw).strip().lower()
-    # Host eligibility and binary presence are not permission to read cookies.
-    # Keep prediction and acquisition behind this same positive admission gate.
-    return setting == "off" or not (
-        setting == "on" or env._truthy(consent_config.get("BROWSER_CONSENT"))
+    if config is not None and env.cookie_access_denied(config):
+        return True
+
+    env_setting = str(env.read_secret_env("AGENTCOOKIE") or "").strip().lower()
+    cfg_setting = (
+        str(config.get("AGENTCOOKIE") or "").strip().lower()
+        if config is not None
+        else ""
     )
+    if env_setting == "off" or cfg_setting == "off":
+        return True
+
+    if config is not None:
+        setting = cfg_setting or env_setting
+        consent = (
+            config["BROWSER_CONSENT"]
+            if config.get("BROWSER_CONSENT") is not None
+            else env_consent["BROWSER_CONSENT"]
+        )
+        from_browser = (
+            config.get("FROM_BROWSER")
+            if (config.get("FROM_BROWSER") or "").strip()
+            else env_consent["FROM_BROWSER"]
+        )
+    else:
+        setting = env_setting
+        consent = env_consent["BROWSER_CONSENT"]
+        from_browser = env_consent["FROM_BROWSER"]
+
+    if setting == "on":
+        return False
+    if _has_pinned_browser_selection(from_browser):
+        return True
+    return not env._truthy(consent)
 
 
 def is_available(config: Optional[Dict[str, Any]] = None) -> bool:
@@ -185,7 +205,6 @@ def read_x_cookies(config: Optional[Dict[str, Any]] = None) -> Optional[Dict[str
         return None
 
     if result.returncode != 0:
-        # stderr may carry a reason; do not echo it (it can contain values).
         _log(f"exited {result.returncode}; skipping")
         return None
 
