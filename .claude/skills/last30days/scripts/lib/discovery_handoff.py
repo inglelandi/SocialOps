@@ -19,50 +19,47 @@ than failing the run.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
+import os
+import re
 import secrets
+import stat
+import sys
+import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
-from . import env, log, pipeline, rerank, schema
+from . import env, log, pipeline, private_files, rerank, schema
 
 
-# How long a nominations bundle stays valid. Deliberately a module constant
-# and NOT the LAST30DAYS_REPORT_CACHE_TTL_SECONDS env knob: a user who
-# lowered the report-cache TTL for drill freshness must not shrink the
-# window a host has to author judgments.
 DISCOVERY_HANDOFF_TTL_SECONDS = 3600.0
+_HOST_STDIN_MAX_BYTES = 1024 * 1024
 
 NOMINATIONS_BUNDLE_FILENAME = "discover-nominations.json"
 PENDING_REPORT_FILENAME = "discover-pending.json"
+_BUNDLE_ID = re.compile(r"[0-9a-f]{16}")
 
 _VALID_TIERS = ("deep", "shallow")
+MAX_LOOKBACK_DAYS = 3650
+_MAX_LOOKBACK_DAYS = MAX_LOOKBACK_DAYS
 
 _RESWEEP_REMEDY = "Run a fresh `--discover --nominate-only` re-sweep."
 
-# Leg-3 remedy: the pending report is leg-2 output, so the first fix is to
-# re-run the resume leg; only when the bundle itself has also gone stale does
-# the whole protocol restart.
 _RESUME_REMEDY = (
     "Re-run the resume leg (`--discover --judgments <file>`), or the full "
     "protocol from `--discover --nominate-only` if the bundle is stale too."
 )
 
-# Defensive caps on host-supplied text, ported from the retired engine-judge
-# pass: names become search queries and the /last30days handoff, angles
-# render verbatim on trend cards, so a runaway (or adversarial) value never
-# yields an unbounded string.
 _NAME_MAX_CHARS = 96
 _ANGLE_MAX_CHARS = 200
 
-# Unified trailing-punctuation charset for word-boundary truncation: names
-# and angle sentences share it so the strip sets cannot drift.
 _TRUNCATE_STRIP_CHARS = " \"'`.,;:!?-"
 
-# Digest evidence caps: the surface the engine judge used to see per
-# nomination (leader title, leader snippet, strongest community comment).
 _DIGEST_TITLE_MAX_CHARS = 220
 _DIGEST_SNIPPET_MAX_CHARS = 420
 _DIGEST_COMMENT_MAX_CHARS = 340
@@ -76,6 +73,10 @@ class HandoffContractError(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+class _StaleHandoffError(HandoffContractError):
+    """Expired state may be skipped when selecting an unambiguous run."""
 
 
 @dataclass(frozen=True)
@@ -148,8 +149,6 @@ class HostJudgment:
     worthiness: int | None
 
 
-# The per-row-absent marker: what ``judgment_for`` returns for a nomination
-# the host omitted entirely. Every field falls back to the bundle heuristics.
 ROW_ABSENT = HostJudgment(name=None, junk=None, worthiness=None)
 
 
@@ -175,10 +174,11 @@ class PendingReport:
     run_ref: str
     report: dict[str, Any]
     angle_inputs: dict[str, dict[str, str]]
-    # Leg-2 provenance: True when a --mock resume wrote this file. Files
-    # written before the flag existed read as real (False).
     mock: bool = False
     path: Path | None = None
+
+
+_Envelope = tuple[Path, dict[str, Any], str, Any]
 
 
 def _warn(message: str) -> None:
@@ -200,39 +200,248 @@ def handoff_state_dir(
     return None
 
 
-def nominations_bundle_path(state_dir: str | Path) -> Path:
-    """The nominations bundle file inside a handoff state directory."""
-    return Path(state_dir) / NOMINATIONS_BUNDLE_FILENAME
+def validate_bundle_id(value: object) -> str:
+    """Only engine-generated IDs may be interpolated into a handoff path."""
+    if not isinstance(value, str) or _BUNDLE_ID.fullmatch(value) is None:
+        raise HandoffContractError(
+            "Invalid bundle_id (expected the 16 lowercase hexadecimal characters "
+            "printed by leg 1). Check the original handoff and re-run this same leg."
+        )
+    return value
 
 
-def pending_report_path(state_dir: str | Path) -> Path:
-    """The leg-2 pending-report file inside a handoff state directory."""
-    return Path(state_dir) / PENDING_REPORT_FILENAME
+def _handoff_path(state_dir: str | Path, filename: str, bundle_id: str | None) -> Path:
+    if bundle_id is not None:
+        filename = f"{Path(filename).stem}-{validate_bundle_id(bundle_id)}.json"
+    return Path(state_dir) / filename
 
 
-def _search_paths(
-    save_dir: str | Path | None,
-    config_dir: Path | None,
-    path_fn: Callable[[Path], Path],
-) -> list[Path]:
-    """Candidate handoff-file locations: ONLY the save dir when one was
-    supplied, else the config dir. An explicit save dir is the protocol's
-    single handoff store (mirroring ``_scoped_store_db`` and SKILL.md's "a
-    different or missing save dir on a later leg means the leg cannot find
-    them" contract), so a handoff file in the config dir must never silently
-    satisfy a save-dir run. ``path_fn`` picks which handoff file (bundle vs
-    pending)."""
-    if save_dir:
-        return [path_fn(Path(save_dir).expanduser().resolve())]
-    if config_dir is not None:
-        return [path_fn(Path(config_dir))]
-    return []
+def nominations_bundle_path(state_dir: str | Path, bundle_id: str | None = None) -> Path:
+    """A run's nominations file, or the legacy singleton when no ID is given."""
+    return _handoff_path(state_dir, NOMINATIONS_BUNDLE_FILENAME, bundle_id)
+
+
+def pending_report_path(state_dir: str | Path, bundle_id: str | None = None) -> Path:
+    """A run's pending report, or the legacy singleton when no ID is given."""
+    return _handoff_path(state_dir, PENDING_REPORT_FILENAME, bundle_id)
+
+
+def _keyed_paths(state_dir: Path, filename: str) -> Iterator[tuple[Path, str]]:
+    prefix = f"{Path(filename).stem}-"
+    for path in state_dir.glob(f"{prefix}*.json"):
+        bundle_id = path.stem.removeprefix(prefix)
+        if _BUNDLE_ID.fullmatch(bundle_id):
+            yield path, bundle_id
+
+
+def _fresh_handoffs(
+    state_dir: Path, filename: str, *, exclude_keyed_id: str | None = None,
+) -> tuple[dict[str, _Envelope], _StaleHandoffError | None]:
+    """Inspect fresh envelopes only; parse the full report for the chosen run."""
+    results = {}
+    stale = None
+    candidates: list[tuple[Path, str | None]] = list(_keyed_paths(state_dir, filename))
+    legacy = state_dir / filename
+    if legacy.exists() or legacy.is_symlink():
+        candidates.append((legacy, None))
+    for path, expected in candidates:
+        if expected is not None and expected == exclude_keyed_id:
+            continue
+        try:
+            envelope = _parse_handoff_envelope(path, filename, expected_id=expected)
+        except _StaleHandoffError as exc:
+            stale = exc
+            continue
+        except HandoffContractError:
+            # A publisher may have pruned an expired file after enumeration.
+            if not path.exists() and not path.is_symlink():
+                continue
+            raise
+        results.setdefault(envelope[2], envelope)
+        if len(results) > 1:
+            break  # A second live ID is sufficient to reject implicit selection.
+    return results, stale
+
+
+def _read_handoff(
+    state_dir: Path | None, filename: str, bundle_id: str | None,
+) -> _Envelope:
+    searched = []
+    if state_dir is not None:
+        legacy = state_dir / filename
+        if bundle_id is not None:
+            searched = [_handoff_path(state_dir, filename, bundle_id), legacy]
+            for path in searched:
+                if path.exists() or path.is_symlink():
+                    return _parse_handoff_envelope(path, filename, expected_id=bundle_id)
+        else:
+            searched = [legacy]
+            live, stale = _fresh_handoffs(state_dir, filename)
+            if len(live) > 1:
+                raise HandoffContractError(
+                    f"Multiple discovery runs are active in {state_dir}; "
+                    "select the original bundle_id (use --bundle-id on an "
+                    "angle-less --finalize)."
+                )
+            if live:
+                return next(iter(live.values()))
+            if stale is not None:
+                raise stale
+    missing, remedy = (
+        ("No discovery nominations bundle found.", _RESWEEP_REMEDY)
+        if filename == NOMINATIONS_BUNDLE_FILENAME else
+        ("No pending discovery report found.", _RESUME_REMEDY)
+    )
+    raise HandoffContractError(
+        f"{missing} Searched:\n{_searched_lines(searched)}\n"
+        + (
+            f"Check bundle_id {bundle_id!r} against the original handoff. "
+            if bundle_id is not None else ""
+        )
+        + remedy
+    )
+
+
+@contextlib.contextmanager
+def _handoff_write_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize publication and expiry cleanup, not sweep/enrichment work."""
+    lock_path = state_dir / ".discover-handoff.lock"
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or lock_path.is_symlink():
+            raise OSError(f"Expected a regular handoff lock: {lock_path}")
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            import msvcrt
+            # Like brief_capture's sidecar, lock byte 0 even on an empty file.
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if os.name == "posix":
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _prune_expired_handoffs(state_dir: Path) -> None:
+    """Best-effort remove expired *keyed* files under the publication lock."""
+    for filename, kind in (
+        (NOMINATIONS_BUNDLE_FILENAME, schema.DISCOVERY_NOMINATIONS_KIND),
+        (PENDING_REPORT_FILENAME, schema.DISCOVERY_PENDING_KIND),
+    ):
+        for path, bundle_id in _keyed_paths(state_dir, filename):
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                # New files cannot be expired just because a clock skewed.
+                if time.time() - info.st_mtime <= DISCOVERY_HANDOFF_TTL_SECONDS:
+                    continue
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("kind") == kind
+                    and payload.get("bundle_id") == bundle_id
+                    and not env.is_timestamp_fresh(
+                        payload.get("generated_at"), DISCOVERY_HANDOFF_TTL_SECONDS
+                    )
+                ):
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError, RecursionError):
+                continue
+
+
+def _write_handoff(
+    path: Path, payload: dict[str, Any], label: str, *, prune: bool = False,
+) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Stage outside the short publication lock, in the destination directory.
+        staged = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", delete=False,
+        )
+        try:
+            with staged:
+                json.dump(payload, staged, indent=2)
+            with _handoff_write_lock(path.parent):
+                private_files.replace_staged_file(staged.name, path)
+                if prune:
+                    with contextlib.suppress(OSError):
+                        _prune_expired_handoffs(path.parent)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+    except OSError as exc:
+        raise HandoffContractError(f"Could not write {label} {path}: {exc}") from exc
+
+
+def write_pending_report(state_dir: Path, payload: dict[str, Any]) -> Path:
+    path = pending_report_path(state_dir, validate_bundle_id(payload.get("bundle_id")))
+    _write_handoff(path, payload, "pending discovery report")
+    return path
+
+
+def clear_pending_report(state_dir: Path, bundle_id: str) -> None:
+    """A zero-survivor resume invalidates only its own prior pending report."""
+    path = pending_report_path(state_dir, bundle_id)
+    legacy = pending_report_path(state_dir)
+    try:
+        with _handoff_write_lock(state_dir):
+            path.unlink(missing_ok=True)
+            if legacy.is_file() and not legacy.is_symlink():
+                try:
+                    payload = json.loads(legacy.read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError):
+                    return
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("kind") == schema.DISCOVERY_PENDING_KIND
+                    and payload.get("bundle_id") == bundle_id
+                ):
+                    legacy.unlink(missing_ok=True)
+    except OSError as exc:
+        raise HandoffContractError(f"Could not clear pending discovery report {path}: {exc}") from exc
 
 
 def _searched_lines(searched: list[Path]) -> str:
     if not searched:
         return "  (no --save-dir and no config directory available)"
     return "\n".join(f"  - {path}" for path in searched)
+
+
+def validate_lookback_days(
+    value: object,
+    *,
+    field_name: str = "lookback_days",
+    source_desc: str | None = None,
+    remedy: str = "",
+) -> int:
+    """Validate a discovery handoff lookback window (integer in 1..MAX_LOOKBACK_DAYS).
+
+    Shared across leg-1 pre-sweep CLI entry, bundle writing, and leg-2 bundle
+    reading so leg 1 can never sweep or write a bundle that leg 2 rejects.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 1
+        or value > MAX_LOOKBACK_DAYS
+    ):
+        prefix = f"{source_desc} has invalid {field_name}" if source_desc else f"Invalid {field_name}"
+        suffix = f" {remedy}" if remedy else ""
+        raise HandoffContractError(
+            f"{prefix} (expected integer in 1..{MAX_LOOKBACK_DAYS}).{suffix}"
+        )
+    return value
 
 
 def write_nominations_bundle(
@@ -265,6 +474,7 @@ def write_nominations_bundle(
     """
     if tier not in _VALID_TIERS:
         raise ValueError(f"tier must be one of {_VALID_TIERS}, got {tier!r}")
+    lookback_days = validate_lookback_days(lookback_days)
     state_dir = handoff_state_dir(save_dir, config_dir)
     if state_dir is None:
         raise HandoffContractError(
@@ -327,16 +537,8 @@ def write_nominations_bundle(
         },
         "nominations": rows,
     }
-    path = nominations_bundle_path(state_dir)
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    except OSError as exc:
-        # A locked/read-only/full disk is the protocol's clean exit-2 path,
-        # never a traceback.
-        raise HandoffContractError(
-            f"Could not write nominations bundle {path}: {exc}"
-        ) from exc
+    path = nominations_bundle_path(state_dir, bundle_id)
+    _write_handoff(path, payload, "nominations bundle", prune=True)
     return NominationsBundle(
         schema_version=schema.DISCOVERY_NOMINATIONS_SCHEMA_VERSION,
         bundle_id=bundle_id,
@@ -364,6 +566,7 @@ def write_nominations_bundle(
 
 def read_nominations_bundle(
     *,
+    bundle_id: str | None = None,
     save_dir: str | Path | None = None,
     config_dir: Path | None = None,
 ) -> NominationsBundle:
@@ -373,40 +576,45 @@ def read_nominations_bundle(
     dir - never both (no cross-store fallback). Raises HandoffContractError
     (naming the searched location and the re-sweep remedy) when no bundle
     exists, and for any top-level contract violation in the file found.
+    Without an explicit ID, a single fresh run is required.
     """
-    searched = _search_paths(save_dir, config_dir, nominations_bundle_path)
-    path = next((candidate for candidate in searched if candidate.exists()), None)
-    if path is None:
-        raise HandoffContractError(
-            "No discovery nominations bundle found. Searched:\n"
-            f"{_searched_lines(searched)}\n{_RESWEEP_REMEDY}"
-        )
-    return _parse_bundle_file(path)
+    return _parse_bundle_file(*_read_handoff(
+        handoff_state_dir(save_dir, config_dir), NOMINATIONS_BUNDLE_FILENAME, bundle_id,
+    ))
 
 
 def _parse_handoff_envelope(
-    path: Path,
-    *,
-    label: str,
-    kind: str,
-    schema_version: str,
-    remedy: str,
-    missing_id_context: str,
-    stale_context: str,
-) -> tuple[dict[str, Any], str, Any]:
+    path: Path, filename: str, *, expected_id: str | None = None,
+) -> _Envelope:
     """Shared strict top-level validation for the two engine-written handoff
     files (nominations bundle, pending report): readable, valid JSON object,
     right kind and schema version, bundle_id present, within TTL. Returns
-    (payload, bundle_id, generated_at)."""
+    (path, payload, bundle_id, generated_at)."""
+    if filename == NOMINATIONS_BUNDLE_FILENAME:
+        label = "Nominations bundle"
+        kind = schema.DISCOVERY_NOMINATIONS_KIND
+        schema_version = schema.DISCOVERY_NOMINATIONS_SCHEMA_VERSION
+        remedy = _RESWEEP_REMEDY
+        missing_id_context = "judgments cannot bind to it"
+        stale_context = "the momentum window it captured has moved on"
+    else:
+        label = "Pending discovery report"
+        kind = schema.DISCOVERY_PENDING_KIND
+        schema_version = schema.DISCOVERY_PENDING_SCHEMA_VERSION
+        remedy = _RESUME_REMEDY
+        missing_id_context = "angles cannot bind to it"
+        stale_context = "the judged window it captured has moved on"
     try:
+        if path.is_symlink():
+            raise OSError(f"Refusing to follow handoff symlink: {path}")
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise HandoffContractError(
             f"Could not read {label.lower()} {path}: {exc}"
         ) from exc
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise HandoffContractError(
             f"{label} {path} is not valid JSON: {exc}"
         ) from exc
@@ -427,41 +635,130 @@ def _parse_handoff_envelope(
             f"{label} {path} has kind {file_kind!r}; expected "
             f"{kind!r}. {remedy}"
         )
-    bundle_id = str(payload.get("bundle_id") or "")
+    raw_bundle_id = payload.get("bundle_id")
+    bundle_id = raw_bundle_id.strip() if isinstance(raw_bundle_id, str) else ""
     if not bundle_id:
         raise HandoffContractError(
             f"{label} {path} is missing its bundle_id; "
             f"{missing_id_context}. {remedy}"
         )
+    if expected_id is not None and bundle_id != expected_id:
+        raise HandoffContractError(
+            f"Handoff {path} carries bundle_id {bundle_id!r}, not "
+            f"the requested {expected_id!r}. Use the original handoff for this run."
+        )
     generated_at = payload.get("generated_at")
     if not env.is_timestamp_fresh(generated_at, DISCOVERY_HANDOFF_TTL_SECONDS):
-        raise HandoffContractError(
+        raise _StaleHandoffError(
             f"{label} {path} is stale (generated_at="
             f"{generated_at!r}, TTL {int(DISCOVERY_HANDOFF_TTL_SECONDS)}s): "
             f"{stale_context}. {remedy}"
         )
-    return payload, bundle_id, generated_at
+    return path, payload, bundle_id, generated_at
 
 
-def _parse_bundle_file(path: Path) -> NominationsBundle:
-    payload, bundle_id, generated_at = _parse_handoff_envelope(
-        path,
-        label="Nominations bundle",
-        kind=schema.DISCOVERY_NOMINATIONS_KIND,
-        schema_version=schema.DISCOVERY_NOMINATIONS_SCHEMA_VERSION,
-        remedy=_RESWEEP_REMEDY,
-        missing_id_context="judgments cannot bind to it",
-        stale_context="the momentum window it captured has moved on",
-    )
+def _parse_mock_flag(payload: dict[str, Any], path: Path, *, label: str, remedy: str) -> bool:
+    raw_mock = payload.get("mock")
+    if raw_mock is None:
+        return False
+    if not isinstance(raw_mock, bool):
+        raise HandoffContractError(
+            f"{label} {path} has non-boolean \"mock\" value "
+            f"{raw_mock!r}. {remedy}"
+        )
+    return raw_mock
+
+
+def _validate_nomination(nomination: pipeline.Nomination) -> None:
+    """Validate deserialized nomination and seed-item field types so one
+    corrupt row is skipped cleanly instead of crashing resume/digest/sorting."""
+    if not isinstance(nomination.name, str):
+        raise TypeError("nomination.name must be a string")
+    if not isinstance(nomination.summary, str):
+        raise TypeError("nomination.summary must be a string")
+    if not math.isfinite(nomination.seed_score):
+        raise ValueError("nomination.seed_score must be finite")
+    if nomination.worthiness is not None and not math.isfinite(nomination.worthiness):
+        raise ValueError("nomination.worthiness must be finite")
+    for item in nomination.items:
+        if not isinstance(item.item_id, str):
+            raise TypeError("item.item_id must be a string")
+        if not isinstance(item.source, str) or not item.source.strip():
+            raise TypeError("item.source must be a non-empty string")
+        for attr in ("title", "body", "url", "snippet", "why_relevant", "date_confidence"):
+            if not isinstance(getattr(item, attr), str):
+                raise TypeError(f"item.{attr} must be a string")
+        for attr in ("author", "container", "published_at"):
+            val = getattr(item, attr)
+            if val is not None and not isinstance(val, str):
+                raise TypeError(f"item.{attr} must be a string or null")
+        if not math.isfinite(item.relevance_hint):
+            raise ValueError("item.relevance_hint must be finite")
+        for key, val in item.engagement.items():
+            if not isinstance(key, str):
+                raise TypeError("item.engagement keys must be strings")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if not math.isfinite(float(val)):
+                    raise ValueError(f"item.engagement[{key!r}] must be finite")
+        top_comments = item.metadata.get("top_comments")
+        if top_comments is not None:
+            if not isinstance(top_comments, list):
+                raise TypeError("item.metadata.top_comments must be a list")
+            for comment in top_comments:
+                if not isinstance(comment, dict):
+                    continue
+                for text_key in ("excerpt", "text", "body"):
+                    text_val = comment.get(text_key)
+                    if text_val is not None and not isinstance(text_val, str):
+                        raise TypeError(f"comment.{text_key} must be a string or null")
+
+
+def _parse_bundle_file(
+    path: Path, payload: dict[str, Any], bundle_id: str, generated_at: Any,
+) -> NominationsBundle:
     version = payload.get("schema_version")
+    mock_flag = _parse_mock_flag(
+        payload, path, label="Nominations bundle", remedy=_RESWEEP_REMEDY
+    )
 
-    context = payload.get("context") or {}
+    raw_context = payload.get("context")
+    if raw_context is None:
+        context: dict[str, Any] = {}
+    elif isinstance(raw_context, dict):
+        context = raw_context
+    else:
+        raise HandoffContractError(
+            f"Nominations bundle {path} has malformed \"context\" "
+            f"(expected object, got {type(raw_context).__name__}). {_RESWEEP_REMEDY}"
+        )
+
     boundary = context.get("enrichment_source_boundary")
+    if boundary is not None and (
+        not isinstance(boundary, list) or any(not isinstance(s, str) for s in boundary)
+    ):
+        raise HandoffContractError(
+            f"Nominations bundle {path} has malformed "
+            f"context.enrichment_source_boundary. {_RESWEEP_REMEDY}"
+        )
     requested = context.get("requested_sources")
-    try:
-        lookback_days = int(context.get("lookback_days") or 30)
-    except (TypeError, ValueError):
+    if requested is not None and (
+        not isinstance(requested, list) or any(not isinstance(s, str) for s in requested)
+    ):
+        raise HandoffContractError(
+            f"Nominations bundle {path} has malformed "
+            f"context.requested_sources. {_RESWEEP_REMEDY}"
+        )
+
+    raw_lookback = context.get("lookback_days")
+    if raw_lookback is None:
         lookback_days = 30
+    else:
+        lookback_days = validate_lookback_days(
+            raw_lookback,
+            field_name="context.lookback_days",
+            source_desc=f"Nominations bundle {path}",
+            remedy=_RESWEEP_REMEDY,
+        )
 
     rows_raw = payload.get("nominations")
     if not isinstance(rows_raw, list):
@@ -472,25 +769,59 @@ def _parse_bundle_file(path: Path) -> NominationsBundle:
         )
 
     nominations: list[BundleNomination] = []
+    seen_ids: set[str] = set()
     for position, row in enumerate(rows_raw, start=1):
-        # Lenient per row: the bundle is engine-written, but one corrupted
-        # row must not discard the rest of the pool.
         if not isinstance(row, dict):
             _warn(
                 f"skipping malformed nomination row {position} in "
                 f"{path.name} (not an object)"
             )
             continue
-        try:
-            nomination = pipeline.Nomination(
-                **schema.nomination_kwargs_from_dict(row.get("nomination") or {})
+        nom_raw = row.get("nomination")
+        if not isinstance(nom_raw, dict):
+            _warn(
+                f"skipping unparseable nomination row {position} in "
+                f"{path.name}: nomination field is not an object"
             )
-        except (KeyError, TypeError, ValueError) as exc:
+            continue
+        items_raw = nom_raw.get("items")
+        if items_raw is not None and not isinstance(items_raw, list):
+            _warn(
+                f"skipping unparseable nomination row {position} in "
+                f"{path.name}: nomination.items is not a list"
+            )
+            continue
+        try:
+            for item_raw in items_raw or ():
+                if not isinstance(item_raw, dict):
+                    raise TypeError("nomination item must be an object")
+                if item_raw.get("engagement") is not None and not isinstance(item_raw.get("engagement"), dict):
+                    raise TypeError("nomination item.engagement must be an object")
+                if item_raw.get("metadata") is not None and not isinstance(item_raw.get("metadata"), dict):
+                    raise TypeError("nomination item.metadata must be an object")
+            nomination = pipeline.Nomination(
+                **schema.nomination_kwargs_from_dict(nom_raw)
+            )
+            _validate_nomination(nomination)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
             _warn(
                 f"skipping unparseable nomination row {position} in "
                 f"{path.name}: {type(exc).__name__}: {exc}"
             )
             continue
+        raw_id = row.get("id")
+        if raw_id is None:
+            nomination_id = f"n{position}"
+        elif isinstance(raw_id, str) and raw_id.strip():
+            nomination_id = raw_id.strip()
+        else:
+            nomination_id = f"n{position}"
+        if nomination_id in seen_ids:
+            raise HandoffContractError(
+                f"Nominations bundle {path} contains duplicate nomination id "
+                f"{nomination_id!r}. {_RESWEEP_REMEDY}"
+            )
+        seen_ids.add(nomination_id)
         engagement_raw = row.get("engagement_by_source")
         engagement = {
             str(source): dict(metrics)
@@ -499,29 +830,38 @@ def _parse_bundle_file(path: Path) -> NominationsBundle:
             )
             if isinstance(metrics, dict)
         }
+        sources_raw = row.get("sources")
+        if sources_raw is None:
+            sources: list[str] = []
+        elif isinstance(sources_raw, list):
+            sources = [s for s in sources_raw if isinstance(s, str)]
+            if len(sources) != len(sources_raw):
+                _warn(
+                    f"ignoring non-string entries in sources list on nomination "
+                    f"row {position} in {path.name}"
+                )
+        else:
+            _warn(
+                f"ignoring malformed sources list on nomination row {position} "
+                f"in {path.name}"
+            )
+            sources = []
         nominations.append(BundleNomination(
-            nomination_id=str(row.get("id") or f"n{position}"),
+            nomination_id=nomination_id,
             nomination=nomination,
             cluster_id=str(row.get("cluster_id") or ""),
             heuristic_name=str(row.get("heuristic_name") or ""),
             heuristic_junk=bool(row.get("heuristic_junk")),
-            sources=[str(source) for source in row.get("sources") or []],
+            sources=sources,
             engagement_by_source=engagement,
         ))
 
     if not nominations:
-        # Leg 1 never writes an empty bundle (a zero-nomination sweep
-        # short-circuits with no bundle file), so an empty or all-invalid
-        # nominations array is corrupt state: fail closed, never hand the
-        # resume leg a silently empty pool.
         raise HandoffContractError(
             f"Nominations bundle {path} contains no readable nominations "
             f"(leg 1 never writes an empty pool). {_RESWEEP_REMEDY}"
         )
 
-    # Sweep status is advisory coverage context: restore it through the same
-    # deserializer every report uses, but degrade a malformed map to empty
-    # rather than discarding an otherwise-valid pool.
     try:
         source_status = schema._source_status_from_dict(payload)
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -542,17 +882,15 @@ def _parse_bundle_file(path: Path) -> NominationsBundle:
         domain=str(payload.get("domain") or ""),
         tier=str(payload.get("tier") or "deep"),
         enrichment_source_boundary=(
-            [str(source) for source in boundary]
-            if isinstance(boundary, list) else None
+            list(boundary) if boundary is not None else None
         ),
         requested_sources=(
-            [str(source) for source in requested]
-            if isinstance(requested, list) else None
+            list(requested) if requested is not None else None
         ),
         lookback_days=lookback_days,
         nominations=nominations,
         source_status=source_status,
-        mock=bool(payload.get("mock")),
+        mock=mock_flag,
         path=path,
         warnings=warnings,
     )
@@ -560,6 +898,7 @@ def _parse_bundle_file(path: Path) -> NominationsBundle:
 
 def read_pending_report(
     *,
+    bundle_id: str | None = None,
     save_dir: str | Path | None = None,
     config_dir: Path | None = None,
 ) -> PendingReport:
@@ -573,26 +912,27 @@ def read_pending_report(
     own generated_at - the leg-2 write started a fresh authoring window - and
     the remedy is the resume leg, not a full re-sweep.
     """
-    searched = _search_paths(save_dir, config_dir, pending_report_path)
-    path = next((candidate for candidate in searched if candidate.exists()), None)
-    if path is None:
-        raise HandoffContractError(
-            "No pending discovery report found. Searched:\n"
-            f"{_searched_lines(searched)}\n{_RESUME_REMEDY}"
+    state_dir = handoff_state_dir(save_dir, config_dir)
+    pending = _parse_pending_file(*_read_handoff(
+        state_dir, PENDING_REPORT_FILENAME, bundle_id,
+    ))
+    if bundle_id is None and state_dir is not None:
+        # Even a still-unjudged nomination is another active run. Do not let
+        # an angle-less finalize accidentally consume a previous run's report.
+        live, _ = _fresh_handoffs(
+            state_dir, NOMINATIONS_BUNDLE_FILENAME, exclude_keyed_id=pending.bundle_id,
         )
-    return _parse_pending_file(path)
+        if any(candidate != pending.bundle_id for candidate in live):
+            raise HandoffContractError(
+                f"Multiple discovery runs are active in {state_dir}; "
+                "use --bundle-id to select the pending report."
+            )
+    return pending
 
 
-def _parse_pending_file(path: Path) -> PendingReport:
-    payload, bundle_id, generated_at = _parse_handoff_envelope(
-        path,
-        label="Pending discovery report",
-        kind=schema.DISCOVERY_PENDING_KIND,
-        schema_version=schema.DISCOVERY_PENDING_SCHEMA_VERSION,
-        remedy=_RESUME_REMEDY,
-        missing_id_context="angles cannot bind to it",
-        stale_context="the judged window it captured has moved on",
-    )
+def _parse_pending_file(
+    path: Path, payload: dict[str, Any], bundle_id: str, generated_at: Any,
+) -> PendingReport:
     version = payload.get("schema_version")
     report = payload.get("report")
     if not isinstance(report, dict):
@@ -600,8 +940,6 @@ def _parse_pending_file(path: Path) -> PendingReport:
             f"Pending discovery report {path} must carry a top-level "
             f"\"report\" object. {_RESUME_REMEDY}"
         )
-    # Lenient per row (engine-written, but one corrupt row must not discard
-    # the rest): keep only well-shaped angle-input entries.
     angle_inputs_raw = payload.get("angle_inputs")
     angle_inputs = {
         str(nomination_id): {
@@ -612,6 +950,9 @@ def _parse_pending_file(path: Path) -> PendingReport:
         )
         if isinstance(info, dict)
     }
+    mock_flag = _parse_mock_flag(
+        payload, path, label="Pending discovery report", remedy=_RESUME_REMEDY
+    )
     return PendingReport(
         schema_version=str(version),
         bundle_id=bundle_id,
@@ -619,29 +960,40 @@ def _parse_pending_file(path: Path) -> PendingReport:
         run_ref=str(payload.get("run_ref") or ""),
         report=report,
         angle_inputs=angle_inputs,
-        mock=bool(payload.get("mock")),
+        mock=mock_flag,
         path=path,
     )
 
 
-def _load_host_file(path: str | Path, label: str) -> dict[str, Any]:
-    """Load a host-authored handoff file with strict top-level checks."""
+def load_host_file(path: str | Path, label: str) -> dict[str, Any]:
+    """Load host judgments or angles from a UTF-8 file or standard input."""
     file_path = Path(path).expanduser()
+    from_stdin = str(path) == "-"
+    source = "stdin" if from_stdin else f"file {file_path}"
     try:
-        raw = file_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        if from_stdin:
+            stream = getattr(sys.stdin, "buffer", sys.stdin)
+            data = stream.read(_HOST_STDIN_MAX_BYTES + 1)
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            if len(data) > _HOST_STDIN_MAX_BYTES:
+                raise HandoffContractError(f"{label.capitalize()} stdin exceeds the 1 MiB limit.")
+            raw = data.decode("utf-8")
+        else:
+            raw = file_path.read_text(encoding="utf-8")
+    except (OSError, ValueError, AttributeError) as exc:
         raise HandoffContractError(
-            f"Could not read {label} file {file_path}: {exc}"
+            f"Could not read {label} {source}: {exc}"
         ) from exc
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HandoffContractError(
-            f"{label.capitalize()} file {file_path} is not valid JSON: {exc}"
+            f"{label.capitalize()} {source} is not valid JSON: {exc}"
         ) from exc
     if not isinstance(payload, dict):
         raise HandoffContractError(
-            f"{label.capitalize()} file {file_path} must be a top-level JSON "
+            f"{label.capitalize()} {source} must be a top-level JSON "
             f"object, got {type(payload).__name__}."
         )
     return payload
@@ -667,14 +1019,21 @@ def _require_bundle_binding(
     if file_bundle_id == bundle.bundle_id:
         return
     if isinstance(bundle, PendingReport):
-        searched = _search_paths(save_dir, config_dir, pending_report_path)
+        state_dir = handoff_state_dir(save_dir, config_dir)
+        filename = PENDING_REPORT_FILENAME
         noun = "current pending discovery report"
         location_label = "Pending-report locations searched"
     else:
-        searched = _search_paths(save_dir, config_dir, nominations_bundle_path)
+        state_dir = handoff_state_dir(save_dir, config_dir)
+        filename = NOMINATIONS_BUNDLE_FILENAME
         noun = "current nominations bundle"
         location_label = "Bundle locations searched"
-    if not searched and bundle.path is not None:
+    searched = []
+    if state_dir is not None:
+        if _BUNDLE_ID.fullmatch(bundle.bundle_id):
+            searched.append(_handoff_path(state_dir, filename, bundle.bundle_id))
+        searched.append(state_dir / filename)
+    elif bundle.path is not None:
         searched = [bundle.path]
     raise HandoffContractError(
         f"The {label} file is bound to bundle_id {file_bundle_id!r} but the "
@@ -741,12 +1100,14 @@ def _known_rows(
 
 
 def _clamped_worthiness(raw: object) -> int | None:
-    """Worthiness clamped to 0-100 integers; anything non-numeric is absent."""
+    """Worthiness clamped to 0-100 integers; non-numeric or non-finite values are absent."""
     if isinstance(raw, bool):
         return None
     try:
         value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
         return None
     return max(0, min(100, round(value)))
 
@@ -757,6 +1118,7 @@ def read_judgments(
     *,
     save_dir: str | Path | None = None,
     config_dir: Path | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> dict[str, HostJudgment]:
     """Read the host judgments file for leg 2, keyed by nomination id.
 
@@ -765,9 +1127,11 @@ def read_judgments(
     and ignored, a missing/unusable name or junk field is per-row-absent, and
     worthiness is clamped to 0-100 integers. Nominations with no row at all
     are simply missing from the mapping - use ``judgment_for`` to get the
-    ROW_ABSENT marker for them.
+    ROW_ABSENT marker for them. The CLI may supply the already-loaded payload
+    it used to select the bundle, so stdin (or a changing file) is read once.
     """
-    payload = _load_host_file(path, "judgments")
+    if payload is None:
+        payload = load_host_file(path, "judgments")
     _require_bundle_binding(
         payload, bundle, label="judgments", save_dir=save_dir, config_dir=config_dir,
     )
@@ -781,9 +1145,6 @@ def read_judgments(
     for row_id, row in _known_rows(
         rows, known, row_label="judgments", unknown_label="judgment"
     ):
-        # Only a real JSON boolean is a junk verdict: null, "false", 0, or
-        # any other non-bool value is per-row-absent (bundle heuristic),
-        # never coerced - bool("false") is True.
         raw_junk = row.get("junk")
         judgments[row_id] = HostJudgment(
             name=_sanitized_name(row.get("name")),
@@ -808,6 +1169,7 @@ def read_angles(
     *,
     save_dir: str | Path | None = None,
     config_dir: Path | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> dict[str, HostAngles]:
     """Read the host angles file for leg 3, keyed by nomination id.
 
@@ -818,10 +1180,12 @@ def read_angles(
     returns an empty mapping and every topic ships without angles. When a
     path is given the same strict-top-level / lenient-per-row rules as
     judgments apply; angle sentences are word-boundary capped at 200 chars.
+    The optional preloaded payload is the one used to select the report.
     """
     if path is None:
         return {}
-    payload = _load_host_file(path, "angles")
+    if payload is None:
+        payload = load_host_file(path, "angles")
     _require_bundle_binding(
         payload, bundle, label="angles", save_dir=save_dir, config_dir=config_dir,
     )
@@ -842,7 +1206,6 @@ def read_angles(
         podcast = _sanitized_angle(row.get("podcast"))
         x_article = _sanitized_angle(row.get("x_article"))
         if podcast is None and x_article is None:
-            # No usable hook at all: treat the row as absent.
             continue
         angles[row_id] = HostAngles(podcast=podcast, x_article=x_article)
     return angles
@@ -890,7 +1253,9 @@ def resolve_name_collisions(
             title=nomination.name,
             candidate_ids=candidate_ids,
             representative_ids=candidate_ids[:1],
-            sources=sorted({item.source for item in nomination.items}),
+            sources=sorted({
+                item.source for item in nomination.items if isinstance(item.source, str)
+            }),
             score=nomination.seed_score,
         ))
 
@@ -907,8 +1272,6 @@ def resolve_name_collisions(
                 taken,
             )
             if resolved is None:
-                # Indistinguishable by content: keep the nomination anyway
-                # (distinct stories at leg 1) under an ordinal suffix.
                 suffix = 2
                 while f"{name} {suffix}".casefold() in taken:
                     suffix += 1
@@ -940,7 +1303,7 @@ def build_host_digest(bundle: NominationsBundle) -> str:
     sources, signal, bundle path, judging instructions - stay outside the
     fence."""
     location = str(bundle.path) if bundle.path is not None else (
-        NOMINATIONS_BUNDLE_FILENAME
+        f"discover-nominations-{bundle.bundle_id}.json"
     )
     domain_label = bundle.domain or "global trending (no domain filter)"
     lines = [
@@ -959,9 +1322,7 @@ def build_host_digest(bundle: NominationsBundle) -> str:
         leader = items[0] if items else None
         title = _one_line((leader.title if leader else "") or entry.nomination.name)
         sources = ", ".join(entry.sources) if entry.sources else "unknown"
-        native_total = sum(
-            rerank.discovery_engagement_total(item) for item in items
-        )
+        native_total = rerank.discovery_engagement_for_items(items)
         lines.append(
             f"{entry.nomination_id} | sources: {sources} | "
             f"signal: seed velocity {entry.nomination.seed_score:.1f}, "

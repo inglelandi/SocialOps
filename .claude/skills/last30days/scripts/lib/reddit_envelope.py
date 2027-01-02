@@ -43,8 +43,13 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, BinaryIO, Callable, Iterable, Optional
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from . import env, log, reddit_discover, reddit_hydrate
 from .reddit_refs import UNKNOWN, ThreadRef, canonical_thread
@@ -52,15 +57,12 @@ from .reddit_refs import UNKNOWN, ThreadRef, canonical_thread
 SCHEMA = "last30days-reddit-threads/1"
 STDIN = "-"
 
-# Input bounds. Named so the runbook and the receipts can quote them.
 MAX_BYTES = 1024 * 1024
 MAX_ENTRIES = 1000
 MAX_THREADS = 50
 MAX_FIELD_CHARS = 2048
 
 ENTRY_FIELDS = frozenset({"url", "id"})
-# Counters, in receipt order. The first group is judged when the file is
-# read; the last three after the engine hydrated the threads.
 COUNTERS = (
     "non-reddit",
     "redirect",
@@ -80,9 +82,6 @@ _REMEDY = (
     "without --reddit-threads."
 )
 
-# Directories the envelope must never be read from: the engine's own config
-# dir (which holds .env) and the usual credential stores. Checked after
-# realpath so a symlink cannot reach in.
 _CREDENTIAL_STORES = (
     "~/.config/last30days",
     "~/.config/gh",
@@ -203,8 +202,6 @@ class Envelope:
             line += "; notes: " + "; ".join(self.notes)
         return line
 
-    # -- internals --------------------------------------------------------
-
     def _hydrate(
         self,
         *,
@@ -222,14 +219,11 @@ class Envelope:
         try:
             hydrator = session_hydrator()
             extra = {"session_hydrator": hydrator} if hydrator is not None else {}
-            # No window and no comments yet: the window is judged here so the
-            # out-of-window count is honest, and comment slots go only to
-            # threads that stay.
             hydrated = reddit_hydrate.hydrate(
                 self.refs, topic=self.topic, depth=depth, comments=False,
                 deadline=deadline, **extra,
             )
-        except Exception as exc:  # the host lane must never break the Reddit stream
+        except Exception as exc:
             _log(f"host thread hydration failed: {type(exc).__name__}")
             return "", ""
         in_window: list[dict] = []
@@ -249,7 +243,7 @@ class Envelope:
         if kept and arctic_state not in ("down", "throttled"):
             try:
                 reddit_hydrate.attach_comments(kept, depth, deadline)
-            except Exception as exc:  # comments are a bonus, never a failure
+            except Exception as exc:
                 _log(f"host thread comments failed: {type(exc).__name__}")
         for item in kept:
             item["topic_bar"] = True
@@ -288,10 +282,6 @@ class Envelope:
             self._routes.setdefault(self._subqueries[best][0], []).append(item)
 
 
-# ---------------------------------------------------------------------------
-# Lane context: the pipeline opens it around one Reddit stream call
-# ---------------------------------------------------------------------------
-
 _current: contextvars.ContextVar[Optional[tuple[Envelope, str]]] = contextvars.ContextVar(
     "last30days_reddit_envelope", default=None,
 )
@@ -311,32 +301,113 @@ def current() -> Optional[tuple[Envelope, str]]:
     return _current.get()
 
 
-# ---------------------------------------------------------------------------
-# Reader
-# ---------------------------------------------------------------------------
-
-
 def _log(msg: str) -> None:
     log.source_log("reddit", msg, tty_only=False)
 
 
 def _stat(path: Path) -> os.stat_result:
     """Seam for tests: the size and type check runs before any read."""
-    return os.stat(path)
+    return os.lstat(path)
 
 
-def _protected_roots() -> list[Path]:
+def _raw_protected_roots() -> list[Path]:
     roots: list[Path] = []
     for candidate in (env.CONFIG_DIR, getattr(env, "CONFIG_FILE", None)):
         if candidate:
             roots.append(Path(candidate))
     for store in _CREDENTIAL_STORES:
         roots.append(Path(store).expanduser())
-    return [Path(os.path.realpath(root)) for root in roots]
+    return roots
+
+
+def _protected_roots() -> list[Path]:
+    return [Path(os.path.realpath(root)) for root in _raw_protected_roots()]
+
+
+_DARWIN_F_GETPATH = 50
+_DARWIN_MAXPATHLEN = 1024
+
+
+def _norm_parts(path: Path) -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        return tuple(part.casefold() for part in path.parts)
+    if sys.platform == "win32":
+        return tuple(os.path.normcase(part) for part in path.parts)
+    return path.parts
+
+
+def _is_under(path: Path, roots: Iterable[Path]) -> bool:
+    p_parts = _norm_parts(path)
+    for root in roots:
+        r_parts = _norm_parts(root)
+        if r_parts and len(p_parts) >= len(r_parts) and p_parts[:len(r_parts)] == r_parts:
+            return True
+    return False
 
 
 def _inside_protected(real: Path) -> bool:
-    return any(real == root or root in real.parents for root in _protected_roots())
+    return _is_under(real, _protected_roots())
+
+
+def _win32_fd_real_path(fd: int) -> Optional[Path]:
+    """Canonical path of an open Windows file descriptor via ``GetFinalPathNameByHandleW``."""
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+        kernel32 = ctypes.windll.kernel32
+        get_path = kernel32.GetFinalPathNameByHandleW
+        get_path.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+        get_path.restype = ctypes.c_uint32
+        needed = get_path(handle, None, 0, 0)
+        if not needed:
+            return None
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        written = get_path(handle, buf, len(buf), 0)
+        if not written or written >= len(buf):
+            return None
+        raw = buf.value
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if not raw:
+        return None
+    try:
+        return Path(os.path.realpath(raw))
+    except (OSError, ValueError):
+        return None
+
+
+def _fd_real_path(fd: int) -> Optional[Path]:
+    """Canonical path of an open descriptor (Windows handle, macOS ``F_GETPATH``, Linux ``/proc/self/fd``)."""
+    if sys.platform == "win32":
+        return _win32_fd_real_path(fd)
+    target: Optional[str] = None
+    if sys.platform == "darwin" and fcntl is not None:
+        f_getpath = getattr(fcntl, "F_GETPATH", _DARWIN_F_GETPATH)
+        try:
+            raw = fcntl.fcntl(fd, f_getpath, b"\x00" * _DARWIN_MAXPATHLEN)
+        except (OSError, ValueError):
+            return None
+        if isinstance(raw, (bytes, bytearray)):
+            target = os.fsdecode(bytes(raw).split(b"\x00", 1)[0])
+        elif isinstance(raw, str):
+            target = raw.split("\x00", 1)[0]
+    else:
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+    if not target or not target.startswith("/"):
+        return None
+    try:
+        return Path(os.path.realpath(target))
+    except (OSError, ValueError):
+        return None
 
 
 def _normalize_topic(value: Any) -> str:
@@ -394,31 +465,70 @@ def _entry_ref(entry: Any, counters: dict[str, int]) -> Optional[ThreadRef]:
     return ref
 
 
-def _read_bytes(raw_path: str, fail: Callable[[str], EnvelopeContractError]) -> bytes:
+def _read_bytes(
+    raw_path: str, fail: Callable[[str], EnvelopeContractError], stdin: BinaryIO | None = None,
+) -> bytes:
     if raw_path == STDIN:
-        data = sys.stdin.buffer.read(MAX_BYTES + 1)
+        try:
+            stream = sys.stdin.buffer if stdin is None else stdin
+            data = stream.read(MAX_BYTES + 1)
+        except (OSError, AttributeError, ValueError) as exc:
+            raise fail(f"cannot be read ({type(exc).__name__})") from None
+        if not isinstance(data, (bytes, bytearray)):
+            raise fail("cannot be read (TypeError)")
         if len(data) > MAX_BYTES:
             raise fail(f"exceeds the {MAX_BYTES // 1024} KiB limit")
-        return data
-    real = Path(os.path.realpath(raw_path))
+        return bytes(data)
+    try:
+        abs_path = Path(os.path.abspath(raw_path))
+        real = Path(os.path.realpath(raw_path))
+    except (OSError, ValueError) as exc:
+        raise fail(f"cannot be read ({type(exc).__name__})") from None
+    raw_roots = [Path(os.path.abspath(root)) for root in _raw_protected_roots()]
+    if _is_under(abs_path, raw_roots) or _inside_protected(real):
+        raise fail("is inside a configuration or credential directory")
     try:
         info = _stat(real)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise fail(f"cannot be read ({type(exc).__name__})") from None
     if not stat.S_ISREG(info.st_mode):
         raise fail("is not a regular file")
     if real.suffix.lower() != ".json":
         raise fail("must be a .json file")
-    if _inside_protected(real):
-        raise fail("is inside a configuration or credential directory")
     if info.st_size > MAX_BYTES:
         raise fail(f"exceeds the {MAX_BYTES // 1024} KiB limit")
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        # One open, one bounded read: a file that grows or is replaced after
-        # the size check still cannot load more than the limit.
-        with open(real, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        fd = os.open(real, open_flags)
+        handle = None
+        try:
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode):
                 raise fail("is not a regular file")
+            if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino):
+                raise fail("changed while being read")
+            fd_real = _fd_real_path(fd)
+            if fd_real is None:
+                raise fail("could not be verified safely")
+            if _inside_protected(fd_real):
+                raise fail("is inside a configuration or credential directory")
+            if finfo.st_size > MAX_BYTES:
+                raise fail(f"exceeds the {MAX_BYTES // 1024} KiB limit")
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            if handle is None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        with handle:
             data = handle.read(MAX_BYTES + 1)
     except OSError as exc:
         raise fail(f"cannot be read ({type(exc).__name__})") from None
@@ -427,7 +537,7 @@ def _read_bytes(raw_path: str, fail: Callable[[str], EnvelopeContractError]) -> 
     return data
 
 
-def read(path: str | os.PathLike[str], topic: str) -> Envelope:
+def read(path: str | os.PathLike[str], topic: str, *, stdin: BinaryIO | None = None) -> Envelope:
     """Validate a ``--reddit-threads`` file (or ``-`` for stdin) for this run.
 
     ``topic`` is the run topic. Raises ``EnvelopeContractError`` (exit 2) for
@@ -439,7 +549,7 @@ def read(path: str | os.PathLike[str], topic: str) -> Envelope:
         where = "on stdin" if raw_path == STDIN else raw_path
         return EnvelopeContractError(f"--reddit-threads file {where} {what}. {_REMEDY}")
 
-    data = _read_bytes(raw_path, fail)
+    data = _read_bytes(raw_path, fail, stdin)
     digest = hashlib.sha256(data).hexdigest()
     try:
         payload = json.loads(data.decode("utf-8"))

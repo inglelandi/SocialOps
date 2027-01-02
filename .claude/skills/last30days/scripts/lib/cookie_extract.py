@@ -15,13 +15,15 @@ import os
 import platform
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .cookie_paths import path_is_dir, path_is_file
 from .sqlite_snapshot import copy_snapshot
 
 logger = logging.getLogger(__name__)
+_SQLITE_TEMP_SIDECARS = ("", "-wal", "-shm", "-journal")
 
 
 class CookieDatabaseReadError(RuntimeError):
@@ -43,6 +45,18 @@ def has_complete_pair(result: Optional[Dict[str, str]], cookie_names) -> bool:
     if isinstance(cookie_names, dict):
         cookie_names = cookie_names.get("cookies", [])
     return all(result.get(name) for name in cookie_names)
+
+
+def has_complete_login(
+    result: Optional[Dict[str, str]], domain: str, cookie_names: List[str],
+) -> bool:
+    """Either Reddit login cookie suffices. Other sites need the whole set."""
+    if result and domain.lstrip(".").lower() == "reddit.com":
+        from .env import REDDIT_COOKIE_NAMES
+
+        if set(cookie_names) == set(REDDIT_COOKIE_NAMES):
+            return any(result.get(name) for name in cookie_names)
+    return has_complete_pair(result, cookie_names)
 
 
 def _lock_temp_cookie_copy(path: str) -> None:
@@ -104,7 +118,6 @@ def _get_firefox_profiles_dir() -> Optional[Path]:
     if system == "Darwin":
         path = Path.home() / "Library" / "Application Support" / "Firefox"
     elif system == "Linux":
-        # Default location for most distros
         path = Path.home() / ".mozilla" / "firefox"
         denied = None
         try:
@@ -112,14 +125,12 @@ def _get_firefox_profiles_dir() -> Optional[Path]:
                 return path
         except PermissionError as exc:
             denied = exc
-        # Some distros (e.g. Fedora) honour $XDG_CONFIG_HOME
         xdg_config = os.environ.get("XDG_CONFIG_HOME")
         if xdg_config and os.path.isabs(xdg_config):
             path = Path(xdg_config) / "mozilla" / "firefox"
         else:
             path = Path.home() / ".config" / "mozilla" / "firefox"
     else:
-        # Windows: %APPDATA%\Mozilla\Firefox — best-effort
         appdata = Path.home() / "AppData" / "Roaming" / "Mozilla" / "Firefox"
         path = appdata
     if path_is_dir(path):
@@ -127,6 +138,21 @@ def _get_firefox_profiles_dir() -> Optional[Path]:
     if system == "Linux" and denied is not None:
         raise denied
     return None
+
+
+def _zen_profiles_dir_candidates() -> list[Path]:
+    system = platform.system()
+    home = Path.home()
+    if system == "Darwin":
+        return [home / "Library" / "Application Support" / "zen"]
+    if system == "Linux":
+        xdg_config = os.environ.get("XDG_CONFIG_HOME")
+        config_home = Path(xdg_config) if xdg_config and os.path.isabs(xdg_config) else home / ".config"
+        flatpak_root = home / ".var" / "app" / "app.zen_browser.zen"
+        return [home / ".zen", config_home / "zen", flatpak_root / "zen", flatpak_root / ".zen"]
+    appdata = os.environ.get("APPDATA")
+    roaming = Path(appdata) if appdata and os.path.isabs(appdata) else home / "AppData" / "Roaming"
+    return [roaming / "zen"]
 
 
 def _load_profiles_ini(ini_path: Path) -> configparser.ConfigParser:
@@ -174,7 +200,6 @@ def _find_default_profile(
                             denials.extend(denied)
                         return candidate
 
-            # Second pass: Profile section with Default=1
             for section in config.sections():
                 if section.startswith("Profile") and config.has_option(section, "Default") and config.get(section, "Default") == "1":
                     try:
@@ -187,7 +212,6 @@ def _find_default_profile(
                             denials.extend(denied)
                         return resolved
 
-            # Third pass: first Profile section that exists on disk
             for section in config.sections():
                 if section.startswith("Profile"):
                     try:
@@ -204,7 +228,6 @@ def _find_default_profile(
         except (configparser.Error, OSError, UnicodeDecodeError) as exc:
             logger.debug("Failed to parse profiles.ini: %s", exc)
 
-    # Fallback: scan directory for anything that looks like a profile
     profile = _fallback_find_profile(profiles_dir, denied)
     if denials is not None:
         denials.extend(denied)
@@ -253,49 +276,180 @@ def _fallback_find_profile(
     return None
 
 
+def _unlink_sqlite_temp_files(path: Optional[str]) -> None:
+    """Remove a temporary SQLite copy and any WAL/SHM/journal sidecars."""
+    if not path:
+        return
+    for suffix in _SQLITE_TEMP_SIDECARS:
+        try:
+            Path(path + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _select_scoped_firefox_cookies(
+    rows: List[tuple[Any, ...]],
+    wanted: str,
+    preferred_host: str,
+    cookie_names: List[str],
+    now_unix: int,
+    *,
+    schema_version: int = 0,
+) -> Optional[Dict[str, str]]:
+    """Select cookie values from a single non-expired Firefox scope without mixing."""
+    allowed_hosts = (wanted, f".{wanted}")
+    scopes: Dict[tuple[str, str, str], Dict[str, List[tuple[int, int, bool, int, str]]]] = {}
+    for name, value, host, path, expiry, is_secure, is_httponly, origin_attrs in rows:
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            expiry_val = int(expiry) if expiry is not None else 0
+        except (TypeError, ValueError):
+            continue
+        if expiry_val != 0:
+            # Firefox 142+ (PRAGMA user_version >= 16) stores moz_cookies.expiry
+            # in Unix milliseconds instead of Unix seconds.
+            if schema_version >= 16 or (schema_version == 0 and expiry_val >= 10**11):
+                expiry_val //= 1000
+            if expiry_val <= now_unix:
+                continue
+        host_norm = str(host or "").strip().lower()
+        if host_norm not in allowed_hosts:
+            continue
+        path_norm = path if isinstance(path, str) and path else "/"
+        partition_norm = str(origin_attrs or "").strip()
+        secure_flag = 1 if is_secure else 0
+        httponly_flag = 1 if is_httponly else 0
+        # Host-only (x.com) and domain (.x.com) cookies apply to the same apex
+        # origin per RFC 6265; pair them within one (path, partition).
+        scope_key = (host_norm.lstrip("."), path_norm, partition_norm)
+        scopes.setdefault(scope_key, {}).setdefault(str(name), []).append(
+            (secure_flag, httponly_flag, host_norm == preferred_host, expiry_val, value)
+        )
+
+    if not scopes:
+        return None
+
+    requested = list(dict.fromkeys(cookie_names))
+    resolved_scopes: List[tuple[tuple[Any, ...], Dict[str, str]]] = []
+    for scope_key, by_name in scopes.items():
+        host_base, path_norm, partition_norm = scope_key
+        jar: Dict[str, str] = {}
+        all_secure = True
+        all_httponly = True
+        for name, candidates in by_name.items():
+            candidates.sort(
+                key=lambda item: (
+                    item[0] == 0,
+                    item[1] == 0,
+                    not item[2],
+                    0 if item[3] == 0 else -item[3],
+                )
+            )
+            best = candidates[0]
+            jar[name] = best[4]
+            if best[0] == 0:
+                all_secure = False
+            if best[1] == 0:
+                all_httponly = False
+        if not jar:
+            continue
+        complete = all(name in jar for name in requested)
+        rank = (
+            not complete,
+            partition_norm != "",
+            path_norm != "/",
+            not all_secure,
+            not all_httponly,
+            path_norm,
+            host_base,
+            partition_norm,
+        )
+        resolved_scopes.append((rank, jar))
+
+    if not resolved_scopes:
+        return None
+    resolved_scopes.sort(key=lambda item: item[0])
+    return resolved_scopes[0][1]
+
+
 def _query_cookies_db(
     db_path: Path, domain: str, cookie_names: List[str], *, windows_wsl: bool = False,
 ) -> Optional[Dict[str, str]]:
-    """Snapshot the cookies database to a temp file and query it.
+    """Snapshot the cookies database to a private temp dir and query it.
 
     The snapshot includes committed WAL updates while Firefox is running.
-    Returns {name: value} dict or None if no matching cookies found.
+    Returns {name: value} dict from a single non-expired scope, or None if no
+    matching cookies are found.
     """
     if not path_is_file(db_path):
         return None
+    wanted = domain.strip().lstrip(".").lower()
+    if not wanted or not cookie_names:
+        return None
+    preferred_host = domain.strip().lower()
+    if preferred_host not in (wanted, f".{wanted}"):
+        preferred_host = f".{wanted}"
 
-    tmp_fd = None
-    tmp_path = None
     try:
-        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".sqlite")
-        # Snapshot content only; preserve mkstemp's 0600 permissions.
-        if windows_wsl:
-            copy_snapshot(db_path, tmp_path, wsl_wal_fallback=True)
-        else:
-            copy_snapshot(db_path, tmp_path)
-        _lock_temp_cookie_copy(tmp_path)
+        with tempfile.TemporaryDirectory(prefix="last30days-cookies-") as tmp_dir:
+            if os.name != "nt":
+                os.chmod(tmp_dir, 0o700)
+            tmp_path = str(Path(tmp_dir) / "cookies.sqlite")
+            # Pre-create with 0600 on POSIX and close the fd immediately so
+            # Windows never holds an open descriptor when SQLite writes or
+            # cleanup unlinks the temp database and its WAL/SHM sidecars.
+            tmp_fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(tmp_fd)
+            conn: Optional[sqlite3.Connection] = None
+            schema_version = 0
+            try:
+                if windows_wsl:
+                    copy_snapshot(db_path, tmp_path, wsl_wal_fallback=True)
+                else:
+                    copy_snapshot(db_path, tmp_path)
+                _lock_temp_cookie_copy(tmp_path)
 
-        conn = sqlite3.connect(tmp_path)
-        try:
-            # Build parameterized query — SQLite doesn't support array params,
-            # so we build the IN clause with individual placeholders.
-            placeholders = ",".join("?" for _ in cookie_names)
-            host = domain.lstrip(".")
-            query = (
-                f"SELECT name, value FROM moz_cookies "
-                f"WHERE (host = ? OR host LIKE ?) AND name IN ({placeholders})"
-            )
-            # Match host-only cookies, domain cookies, and subdomains.
-            params = [host, f"%.{host}"] + list(cookie_names)
+                conn = sqlite3.connect(tmp_path)
+                uv_row = conn.execute("PRAGMA user_version").fetchone()
+                schema_version = int((uv_row or (0,))[0] or 0)
+                col_rows = conn.execute("PRAGMA table_info(moz_cookies)").fetchall()
+                col_map = {str(row[1]).lower(): str(row[1]) for row in col_rows}
+                if not {"name", "value", "host"}.issubset(col_map):
+                    return None
 
-            cursor = conn.execute(query, params)
-            rows = cursor.fetchall()
-        finally:
-            conn.close()
+                path_expr = col_map["path"] if "path" in col_map else "'/'"
+                expiry_expr = col_map["expiry"] if "expiry" in col_map else "0"
+                secure_expr = col_map["issecure"] if "issecure" in col_map else "1"
+                httponly_expr = col_map["ishttponly"] if "ishttponly" in col_map else "1"
+                partition_expr = (
+                    col_map["originattributes"] if "originattributes" in col_map else "''"
+                )
+
+                placeholders = ",".join("?" for _ in cookie_names)
+                query = (
+                    f"SELECT name, value, host, {path_expr}, {expiry_expr}, "
+                    f"{secure_expr}, {httponly_expr}, {partition_expr} "
+                    f"FROM moz_cookies "
+                    f"WHERE LOWER(host) IN (?, ?) AND name IN ({placeholders})"
+                )
+                params = [wanted, f".{wanted}"] + list(cookie_names)
+                rows = conn.execute(query, params).fetchall()
+            finally:
+                if conn is not None:
+                    conn.close()
+                _unlink_sqlite_temp_files(tmp_path)
 
         if not rows:
             return None
-        return {name: value for name, value in rows}
+        return _select_scoped_firefox_cookies(
+            rows,
+            wanted,
+            preferred_host,
+            cookie_names,
+            int(time.time()),
+            schema_version=schema_version,
+        )
 
     except (sqlite3.Error, OSError) as exc:
         if isinstance(exc, PermissionError):
@@ -309,18 +463,6 @@ def _query_cookies_db(
         if windows_wsl:
             raise CookieDatabaseReadError("Could not read Windows Firefox cookies") from exc
         return None
-    finally:
-        if tmp_path:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-        if tmp_fd is not None:
-            try:
-                import os
-                os.close(tmp_fd)
-            except OSError:
-                pass
 
 
 def _try_firefox_dir(
@@ -331,7 +473,7 @@ def _try_firefox_dir(
     Tries the default profile first, then falls back to scanning all
     profiles for matching cookies.  This handles multi-profile setups
     where the user is logged into x.com on a non-default profile.
-    A complete match (all ``cookie_names``) always wins: a partial
+    A complete login always wins: a partial
     default-profile result is kept only as a fallback.
     """
     denials: list[PermissionError] = []
@@ -352,11 +494,10 @@ def _try_firefox_dir(
     if default_profile is not None:
         result = query(default_profile / "cookies.sqlite")
         if result is not None:
-            if has_complete_pair(result, cookie_names):
+            if has_complete_login(result, domain, cookie_names):
                 return result
             fallback = result
         profiles_tried = 1
-    # Fallback: scan every profile directory for matching cookies
     try:
         for child in sorted(profiles_dir.iterdir()):
             try:
@@ -368,7 +509,7 @@ def _try_firefox_dir(
                 if path_is_file(db):
                     result = query(db)
                     if result is not None:
-                        if has_complete_pair(result, cookie_names):
+                        if has_complete_login(result, domain, cookie_names):
                             return result
                         if fallback is None:
                             fallback = result
@@ -410,6 +551,32 @@ def extract_firefox_cookies(
     """
     result = _extract_firefox_with_source(domain, cookie_names)
     return result[0] if result is not None else None
+
+
+def extract_zen_cookies(
+    domain: str, cookie_names: List[str]
+) -> Optional[Dict[str, str]]:
+    """Search Zen's Firefox-format roots for one complete login."""
+    fallback = None
+    first_denial = None
+    for profiles_dir in dict.fromkeys(_zen_profiles_dir_candidates()):
+        try:
+            if not path_is_dir(profiles_dir):
+                continue
+            result = _try_firefox_dir(profiles_dir, domain, cookie_names)
+        except PermissionError as exc:
+            if first_denial is None:
+                first_denial = exc
+            continue
+        if has_complete_login(result, domain, cookie_names):
+            return result
+        if fallback is None and result is not None:
+            fallback = result
+    if fallback is not None:
+        return fallback
+    if first_denial is not None:
+        raise first_denial
+    return None
 
 
 def extract_chrome_cookies(
@@ -508,6 +675,16 @@ def extract_dia_cookies(domain: str, cookie_names: List[str]) -> Optional[Dict[s
     return _extract_chromium_family_cookies("dia", domain, cookie_names)
 
 
+def extract_ardia_cookies(domain: str, cookie_names: List[str]) -> Optional[Dict[str, str]]:
+    """Extract cookies from Ardia (Chromium-based)."""
+    return _extract_chromium_family_cookies("ardia", domain, cookie_names)
+
+
+def extract_egolite_cookies(domain: str, cookie_names: List[str]) -> Optional[Dict[str, str]]:
+    """Extract cookies from ego lite (Chromium-based agent browser by Citro Labs)."""
+    return _extract_chromium_family_cookies("egolite", domain, cookie_names)
+
+
 def extract_chromium_cookies(domain: str, cookie_names: List[str]) -> Optional[Dict[str, str]]:
     """Extract cookies from open-source Chromium for the given domain (macOS only)."""
     return _extract_chromium_family_cookies("chromium", domain, cookie_names)
@@ -544,11 +721,11 @@ def extract_cookies(
     See extract_cookies_with_source() for selection and permission-error behavior.
 
     Args:
-        browser: One of 'firefox', 'chrome', 'brave', 'edge', 'vivaldi',
-            'opera', 'arc', 'dia', 'chromium', 'safari', or 'auto'.
+        browser: One of 'firefox', 'zen', 'chrome', 'brave', 'edge', 'vivaldi',
+            'opera', 'arc', 'dia', 'ardia', 'egolite', 'chromium', 'safari', or 'auto'.
             'auto' tries browsers in platform-appropriate order:
-            - macOS: Chrome -> Brave -> Edge -> Vivaldi -> Opera -> Arc -> Dia -> Chromium -> Firefox -> Safari
-            - Linux: Firefox only
+            - macOS: Chrome -> Brave -> Edge -> Vivaldi -> Opera -> Arc -> Dia -> Ardia -> ego lite -> Chromium -> Firefox -> Zen -> Safari
+            - Linux and Windows: Firefox -> Zen
         domain: The cookie domain to match (e.g. ".x.com").
         cookie_names: List of cookie names to extract.
 
@@ -628,8 +805,8 @@ def extract_cookies_with_source(
     access or database read error does not stop later candidates from being tried.
 
     Args:
-        browser: One of 'firefox', 'chrome', 'brave', 'edge', 'vivaldi',
-            'opera', 'arc', 'dia', 'chromium', 'safari', or 'auto'.
+        browser: One of 'firefox', 'zen', 'chrome', 'brave', 'edge', 'vivaldi',
+            'opera', 'arc', 'dia', 'ardia', 'egolite', 'chromium', 'safari', or 'auto'.
         domain: Bare or dot-prefixed cookie domain (e.g. "x.com" or ".x.com").
         cookie_names: List of cookie names to extract.
 
@@ -645,6 +822,7 @@ def extract_cookies_with_source(
     """
     extractors = {
         "firefox": extract_firefox_cookies,
+        "zen": extract_zen_cookies,
         "chrome": extract_chrome_cookies,
         "brave": extract_brave_cookies,
         "edge": extract_edge_cookies,
@@ -652,6 +830,8 @@ def extract_cookies_with_source(
         "opera": extract_opera_cookies,
         "arc": extract_arc_cookies,
         "dia": extract_dia_cookies,
+        "ardia": extract_ardia_cookies,
+        "egolite": extract_egolite_cookies,
         "chromium": extract_chromium_cookies,
         "safari": extract_safari_cookies,
     }
@@ -666,18 +846,11 @@ def extract_cookies_with_source(
         result = extractor(domain, cookie_names)
         return (result, browser) if result is not None else None
 
-    # Auto mode: try browsers in platform-appropriate order.
-    # Note: the skill's own entry point (env.extract_browser_credentials) builds
-    # its own list that tries the SILENT browsers (Firefox, Safari) first to
-    # avoid macOS Keychain prompts. This standalone "auto" is Chromium-first; the
-    # two orderings are intentional for their respective callers.
     system = platform.system()
     if system == "Darwin":
-        order = ["chrome", "brave", "edge", "vivaldi", "opera", "arc", "dia", "chromium", "firefox", "safari"]
-    elif system == "Linux":
-        order = ["firefox"]
+        order = ["chrome", "brave", "edge", "vivaldi", "opera", "arc", "dia", "ardia", "egolite", "chromium", "firefox", "zen", "safari"]
     else:
-        order = ["firefox"]
+        order = ["firefox", "zen"]
 
     fallback = None
     first_denial = None
@@ -699,7 +872,7 @@ def extract_cookies_with_source(
             continue
 
         if result is not None:
-            if has_complete_pair(result[0], cookie_names):
+            if has_complete_login(result[0], domain, cookie_names):
                 return result
             if fallback is None:
                 fallback = result
