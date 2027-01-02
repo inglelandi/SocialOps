@@ -41,20 +41,116 @@ import os
 import re
 import socket
 import struct
+import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import log
 
 X_COOKIE_NAMES = ("auth_token", "ct0")
+_REDDIT_COOKIE_NAMES = ("token_v2", "reddit_session")
+# Unquoted RFC 6265 cookie-octet values also fit the curl fallback's quoted config.
+_REDDIT_COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+")
+_ALLOWED_REDDIT_HOSTS = ("reddit.com", "www.reddit.com")
+_REDDIT_CDP_HOSTS = ("reddit.com", "www.reddit.com", "old.reddit.com")
+_CHROMIUM_BROWSERS = frozenset({
+    "auto", "chrome", "brave", "edge", "vivaldi", "opera", "arc", "dia", "ardia", "chromium",
+})
 _BASE_DEBUG_PORT = 9222
-# The last30days extras NUX convention port: the agent launches the throwaway
-# login Chrome with SAND_CHROME_REMOTE_DEBUG_PORT=18800 so this lookup finds it.
-# NOT box-chrome's built-in default (which is 9222 + the X display number).
 _BOX_CHROME_PORT = 18800
 
-_HTTP_TIMEOUT = 1.5      # /json and /json/version fetches
-_WS_TIMEOUT = 3.0        # websocket exchange
+_HTTP_TIMEOUT = 1.5
+_WS_TIMEOUT = 3.0
+_MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_WS_TARGET_RE = re.compile(r"/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]+")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects on loopback CDP requests."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"CDP redirects are refused: {msg}", headers, None
+        )
+
+
+def _build_cdp_opener() -> urllib.request.OpenerDirector:
+    """Build an explicit HTTP-only, no-proxy, no-redirect opener for CDP."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.ProxyHandler({}))
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
+_CDP_OPENER = _build_cdp_opener()
+
+
+def _format_netloc(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _parse_cdp_url(
+    raw: str,
+    *,
+    allowed_schemes: Tuple[str, ...],
+    allow_implicit_http: bool = False,
+    require_base_path: bool = False,
+) -> Optional[Tuple[str, str, int, str]]:
+    """Strictly validate a loopback CDP URL and return ``(scheme, host, port, target)``."""
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or not raw.isascii():
+        return None
+    candidate = raw.strip(" ") if allow_implicit_http else raw
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return None
+    if allow_implicit_http and "://" not in candidate:
+        candidate = f"http://{candidate}"
+    try:
+        parts = urllib.parse.urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in allowed_schemes:
+        return None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return None
+    if parts.fragment or "#" in candidate:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None or not (1 <= port <= 65535):
+        return None
+
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    if scheme == "ws":
+        if not _WS_TARGET_RE.fullmatch(target):
+            return None
+        return (scheme, host, port, target)
+
+    if require_base_path:
+        if parts.query or parts.path not in ("", "/"):
+            return None
+        return (scheme, host, port, "")
+
+    if target and target != "/" and not _WS_TARGET_RE.fullmatch(target):
+        return None
+    return (scheme, host, port, target or "/")
 
 
 def _log(msg: str) -> None:
@@ -73,12 +169,21 @@ def _display_number() -> Optional[int]:
         return None
 
 
-def _normalize_base(url: str) -> str:
-    """Return an ``http://host:port`` base for a user-supplied endpoint."""
-    url = url.strip().rstrip("/")
-    if url.startswith(("http://", "https://", "ws://", "wss://")):
-        return url
-    return f"http://{url}"
+def _normalize_base(url: str) -> Optional[str]:
+    """Return a validated canonical loopback ``http://host:port`` or ``ws://...`` endpoint."""
+    parsed = _parse_cdp_url(
+        url,
+        allowed_schemes=("http", "ws"),
+        allow_implicit_http=True,
+        require_base_path=True,
+    )
+    if parsed is None:
+        return None
+    scheme, host, port, target = parsed
+    netloc = _format_netloc(host, port)
+    if scheme == "ws":
+        return f"ws://{netloc}{target}"
+    return f"http://{netloc}"
 
 
 def candidate_endpoints(config: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -93,45 +198,72 @@ def candidate_endpoints(config: Optional[Dict[str, Any]] = None) -> List[str]:
     """
     explicit = ""
     if config is not None:
-        explicit = (config.get("BROWSER_CDP_URL") or "").strip()
-    explicit = explicit or (os.environ.get("BROWSER_CDP_URL") or "").strip()
+        raw_cfg = config.get("BROWSER_CDP_URL")
+        if raw_cfg is not None:
+            explicit = str(raw_cfg).strip(" ")
+    if not explicit:
+        explicit = (os.environ.get("BROWSER_CDP_URL") or "").strip(" ")
     if explicit:
-        return [_normalize_base(explicit)]
+        normalized = _normalize_base(explicit)
+        return [normalized] if normalized is not None else []
 
     endpoints = [f"http://127.0.0.1:{_BOX_CHROME_PORT}"]
     display = _display_number()
-    endpoints.append(f"http://127.0.0.1:{_BASE_DEBUG_PORT + (display or 0)}")
+    display_port = _BASE_DEBUG_PORT + (display or 0)
+    if 1 <= display_port <= 65535:
+        endpoints.append(f"http://127.0.0.1:{display_port}")
     return endpoints
 
 
 def _http_get_json(url: str) -> Optional[Any]:
-    """GET ``url`` and parse JSON, or None (unreachable/non-JSON)."""
+    """GET loopback CDP ``url`` (no proxy, no redirects) and parse JSON, or None."""
+    parsed = _parse_cdp_url(url, allowed_schemes=("http",), allow_implicit_http=False)
+    if parsed is None:
+        return None
+    scheme, host, port, target = parsed
+    safe_url = f"{scheme}://{_format_netloc(host, port)}{target}"
     try:
-        with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as resp:
-            body = resp.read()
-    except (OSError, ValueError):
+        with _CDP_OPENER.open(safe_url, timeout=_HTTP_TIMEOUT) as resp:
+            body = resp.read(_MAX_HTTP_JSON_BYTES)
+    except (OSError, ValueError, OverflowError, UnicodeEncodeError):
         return None
     try:
         return json.loads(body)
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
         return None
 
 
-def _is_chrome_endpoint(base: str) -> bool:
-    """True when ``base``/json/version reports a Chrome/Chromium browser.
-
-    Rejects a Node ``--inspect`` endpoint (whose ``Browser`` is ``node.js/...``)
-    so we never mistake an inspector for a browser.
-    """
+def _browser_product(base: str) -> str:
     version = _http_get_json(f"{base}/json/version")
     if not isinstance(version, dict):
-        return False
-    browser = str(version.get("Browser") or "").lower()
-    return "chrome" in browser or "chromium" in browser
+        return ""
+    return str(version.get("Browser") or "").strip().lower()
+
+
+def _is_chrome_endpoint(base: str) -> bool:
+    """True when ``base``/json/version reports a Chrome/Chromium/Edge browser.
+
+    Rejects a Node ``--inspect`` endpoint (whose ``Browser`` is ``node.js/...``)
+    so we never mistake an inspector for a browser. Microsoft Edge reports
+    ``Edg/<version>`` rather than ``Chrome/<version>``.
+    """
+    browser = _browser_product(base)
+    return (
+        "chrome" in browser
+        or "chromium" in browser
+        or browser.startswith("edg/")
+        or "microsoft edge" in browser
+    )
 
 
 def _page_ws_url(base: str) -> Optional[str]:
     """Find a Chrome PAGE target's webSocketDebuggerUrl on ``base``."""
+    base_parsed = _parse_cdp_url(
+        base, allowed_schemes=("http",), allow_implicit_http=False, require_base_path=True
+    )
+    if base_parsed is None:
+        return None
+    _, base_host, base_port, _ = base_parsed
     targets = _http_get_json(f"{base}/json")
     if not isinstance(targets, list):
         return None
@@ -141,8 +273,19 @@ def _page_ws_url(base: str) -> Optional[str]:
         if target.get("type") != "page":
             continue
         ws_url = target.get("webSocketDebuggerUrl")
-        if isinstance(ws_url, str) and ws_url.startswith("ws://"):
-            return ws_url
+        if not isinstance(ws_url, str):
+            continue
+        ws_parsed = _parse_cdp_url(ws_url, allowed_schemes=("ws",), allow_implicit_http=False)
+        if ws_parsed is None:
+            continue
+        _, ws_host, ws_port, ws_target = ws_parsed
+        if ws_host != base_host or ws_port != base_port:
+            _log(
+                f"refusing cross-endpoint webSocketDebuggerUrl host/port "
+                f"({ws_host}:{ws_port} != {base_host}:{base_port})"
+            )
+            continue
+        return f"ws://{_format_netloc(ws_host, ws_port)}{ws_target}"
     return None
 
 
@@ -167,39 +310,38 @@ class _WSConn:
 
     @classmethod
     def connect(cls, ws_url: str, timeout: float) -> Optional["_WSConn"]:
-        # Plaintext ws:// only. A wss:// URL would need real TLS
-        # (ssl.wrap_socket); this client does not, so refuse it rather than
-        # open a plaintext socket to a TLS endpoint. Defense in depth alongside
-        # the scheme gate in read_x_cookies.
-        match = re.match(r"ws://([^:/]+):(\d+)(/.*)$", ws_url)
-        if not match:
+        parsed = _parse_cdp_url(ws_url, allowed_schemes=("ws",), allow_implicit_http=False)
+        if parsed is None:
             return None
-        host, port, path = match.group(1), int(match.group(2)), match.group(3)
+        _, host, port, path = parsed
+        host_header = _format_netloc(host, port)
+        sock: Optional[socket.socket] = None
         try:
             sock = socket.create_connection((host, port), timeout=timeout)
-        except OSError:
-            return None
-        sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        handshake = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        try:
+            sock.settimeout(timeout)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            handshake = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host_header}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
             sock.sendall(handshake.encode("ascii"))
-        except OSError:
-            sock.close()
+            conn = cls(sock)
+            header = conn._read_http_headers()
+            if header is None or b" 101 " not in header.split(b"\r\n", 1)[0]:
+                sock.close()
+                return None
+            return conn
+        except (OSError, ValueError, OverflowError, UnicodeEncodeError):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             return None
-        conn = cls(sock)
-        header = conn._read_http_headers()
-        if header is None or b" 101 " not in header.split(b"\r\n", 1)[0]:
-            sock.close()
-            return None
-        return conn
 
     def _read_http_headers(self) -> Optional[bytes]:
         while b"\r\n\r\n" not in self._buf:
@@ -211,7 +353,7 @@ class _WSConn:
                 return None
             self._buf += chunk
         head, _, rest = self._buf.partition(b"\r\n\r\n")
-        self._buf = rest  # any bytes after the header belong to the frame stream
+        self._buf = rest
         return head
 
     def send_text(self, payload: bytes) -> bool:
@@ -276,18 +418,24 @@ class _WSConn:
             pass
 
 
-def _get_all_cookies(ws_url: str) -> Optional[List[Dict[str, Any]]]:
-    """Run Network.enable then Network.getAllCookies over one CDP websocket."""
+def _get_cookies(
+    ws_url: str, *, urls: tuple[str, ...] = (),
+) -> Optional[List[Dict[str, Any]]]:
+    """Read cookies for specific URLs, or preserve the X lane's existing request."""
     conn = _WSConn.connect(ws_url, _WS_TIMEOUT)
     if conn is None:
         return None
     try:
-        if not conn.send_text(json.dumps({"id": 1, "method": "Network.enable"}).encode("utf-8")):
+        if urls:
+            request = {"id": 2, "method": "Network.getCookies", "params": {"urls": urls}}
+        else:
+            if not conn.send_text(json.dumps({"id": 1, "method": "Network.enable"}).encode("utf-8")):
+                return None
+            request = {"id": 2, "method": "Network.getAllCookies"}
+        if not conn.send_text(json.dumps(request).encode("utf-8")):
             return None
-        if not conn.send_text(json.dumps({"id": 2, "method": "Network.getAllCookies"}).encode("utf-8")):
-            return None
-        # Read frames until the id=2 response arrives (skipping enable's ack and
-        # any Network.* events the browser pushes after enable).
+        # Skip frames unrelated to the cookie response, including the X lane's
+        # Network.enable acknowledgement and ensuing events.
         for _ in range(200):
             raw = conn.recv_message()
             if raw is None:
@@ -306,9 +454,11 @@ def _get_all_cookies(ws_url: str) -> Optional[List[Dict[str, Any]]]:
         conn.close()
 
 
-# Registrable X hosts we accept cookies from, in preference order. Matched
-# EXACTLY after stripping a single leading dot (never endswith), so a lookalike
-# like ``notx.com`` is not treated as x.com and cannot contribute a cookie.
+def _get_all_cookies(ws_url: str) -> Optional[List[Dict[str, Any]]]:
+    """Run the unscoped cookie request used by the X login lane."""
+    return _get_cookies(ws_url)
+
+
 _ALLOWED_X_HOSTS = ("x.com", "twitter.com")
 
 
@@ -355,7 +505,6 @@ def _pair_from_cookies(cookies: List[Dict[str, Any]]) -> Dict[str, str]:
     pair, a single scope's partial is returned for the caller's incomplete-pair
     log — never a cross-scope mix.
     """
-    # scopes[host][(path, partition)] -> {name: value}
     scopes: Dict[str, Dict[tuple, Dict[str, str]]] = {host: {} for host in _ALLOWED_X_HOSTS}
     for cookie in cookies:
         if not isinstance(cookie, dict):
@@ -372,12 +521,10 @@ def _pair_from_cookies(cookies: List[Dict[str, Any]]) -> Dict[str, str]:
             path = "/"
         scope_key = (path, _canonical_partition(cookie.get("partitionKey")))
         jar = scopes[host].setdefault(scope_key, {})
-        # First value WITHIN this scope only — never across scopes.
         jar.setdefault(name, value)
 
     def _scope_rank(item: tuple) -> tuple:
         (path, partition), _jar = item
-        # unpartitioned (None) before partitioned; path "/" before others.
         return (partition is not None, path != "/", path)
 
     for host in _ALLOWED_X_HOSTS:
@@ -392,25 +539,117 @@ def _pair_from_cookies(cookies: List[Dict[str, Any]]) -> Dict[str, str]:
     return {}
 
 
+def _reddit_cookie_from_cookies(cookies: List[Dict[str, Any]]) -> Optional[tuple[str, str]]:
+    """Choose one root-path, unpartitioned Reddit login cookie."""
+    candidates: List[tuple[int, int, str, str]] = []
+    host_rank = {host: idx for idx, host in enumerate(_ALLOWED_REDDIT_HOSTS)}
+    name_rank = {name: idx for idx, name in enumerate(_REDDIT_COOKIE_NAMES)}
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        name = cookie.get("name")
+        if not isinstance(name, str) or name not in name_rank:
+            continue
+        value = cookie.get("value")
+        if not isinstance(value, str) or not _REDDIT_COOKIE_VALUE.fullmatch(value):
+            continue
+        host = str(cookie.get("domain") or "").removeprefix(".").lower()
+        if host not in host_rank:
+            continue
+        path = cookie.get("path")
+        if path != "/" or cookie.get("partitionKeyOpaque") or _canonical_partition(cookie.get("partitionKey")):
+            continue
+        candidates.append((name_rank[name], host_rank[host], name, value))
+    if not candidates:
+        return None
+    _, _, name, value = min(candidates, key=lambda item: item[:2])
+    return name, value
+
+
+def browser_pin_blocks_cdp(selection: Optional[str]) -> bool:
+    """Require a Chrome selection before CDP for an explicit Zen or ego lite pin."""
+    requested = {browser.strip().lower() for browser in (selection or "").split(",")}
+    return not requested.isdisjoint({"zen", "egolite"}) and requested.isdisjoint({"chrome", "chromium"})
+
+
 def cookie_access_allowed(config: Optional[Dict[str, Any]] = None) -> bool:
     from . import env
 
+    env_consent = {
+        name: env.read_secret_env(name)
+        for name in ("BROWSER_CONSENT", "FROM_BROWSER")
+    }
+    if env.cookie_access_denied(env_consent):
+        return False
     config = config or {}
     if env.cookie_access_denied(config):
         return False
     from_browser = str(config.get("FROM_BROWSER") or "").strip().lower()
+    if browser_pin_blocks_cdp(from_browser or env_consent["FROM_BROWSER"]):
+        return False
     consent = config.get("BROWSER_CONSENT")
     if consent is not None:
         return str(consent).strip().lower() in {"1", "true", "yes", "on"}
     requested = {browser.strip() for browser in from_browser.split(",")}
-    return bool(requested & {"auto", "chrome", "brave", "edge", "vivaldi", "opera", "arc", "dia", "chromium"})
+    return bool(requested & _CHROMIUM_BROWSERS)
+
+
+def reddit_cdp_endpoint(config: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """The explicit Reddit profile endpoint, subject to the session consent and mode."""
+    from . import env
+
+    config = config or {}
+    if os.name == "nt":
+        return None
+    if str(env.read_secret_env("FROM_BROWSER") or "").strip().lower() == "off":
+        return None
+    if env.global_cookie_refusal(config, reddit_consent=True):
+        return None
+    if not env._truthy(config.get(env.REDDIT_CONSENT_VAR)):
+        return None
+    browser = str(config.get(env.REDDIT_FROM_BROWSER_VAR) or "").strip().lower()
+    if browser != "edge":
+        return None
+    endpoint = str(config.get(env.REDDIT_CDP_URL_VAR) or "").strip()
+    base = _normalize_base(endpoint)
+    if not base or not base.startswith("http://"):
+        return None
+    return base
+
+
+def _iter_cdp_cookies(config: Optional[Dict[str, Any]] = None):
+    """Yield ``(base, cookies)`` from each reachable Chromium/Edge CDP endpoint."""
+    for base in candidate_endpoints(config):
+        parsed = _parse_cdp_url(
+            base,
+            allowed_schemes=("http", "ws"),
+            allow_implicit_http=False,
+            require_base_path=True,
+        )
+        if parsed is None:
+            _log(f"refusing unsupported or non-loopback CDP endpoint {base!r}")
+            continue
+        scheme, host, port, target = parsed
+        netloc = _format_netloc(host, port)
+        if scheme == "ws":
+            ws_url = f"ws://{netloc}{target}"
+        else:
+            http_base = f"http://{netloc}"
+            if not _is_chrome_endpoint(http_base):
+                continue
+            ws_url = _page_ws_url(http_base)
+            if not ws_url:
+                continue
+        cookies = _get_all_cookies(ws_url)
+        if cookies:
+            yield base, cookies
 
 
 def read_x_cookies(config: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, str]]:
-    """Return the complete X cookie pair from a live Chrome session, or None.
+    """Return the complete X cookie pair from a live Chrome/Edge session, or None.
 
-    Resolves the debug endpoint (BROWSER_CDP_URL, else 18800 if Chrome, else
-    9222+$DISPLAY), requires a Chrome page target, and calls
+    Resolves the debug endpoint (BROWSER_CDP_URL, else 18800 if Chrome/Edge, else
+    9222+$DISPLAY), requires a browser page target, and calls
     ``Network.getAllCookies``. Returns ``{"auth_token", "ct0"}`` only when BOTH
     cookies are found (no half-pair). Without explicit consent, returns None
     before resolving endpoints or opening a socket. Any failure returns None
@@ -423,35 +662,30 @@ def read_x_cookies(config: Optional[Dict[str, Any]] = None) -> Optional[Dict[str
     if not cookie_access_allowed(config):
         return None
 
-    for base in candidate_endpoints(config):
-        # TLS CDP is NOT supported: the websocket client speaks plaintext only,
-        # so a wss:// endpoint (or an https:// base, which would yield a wss://
-        # page URL) must fail closed rather than be downgraded to a plaintext
-        # connect. Local Chrome CDP is ws://http://.
-        scheme = base.split("://", 1)[0].lower() if "://" in base else "http"
-        if scheme in ("wss", "https"):
-            _log(f"refusing TLS CDP endpoint {base!r}: only ws://http:// is supported (no TLS)")
-            continue
-        # ws:// endpoints (rare, explicit) connect directly; http bases are
-        # validated as Chrome and asked for a page target.
-        if base.startswith("ws://"):
-            ws_url = base
-        else:
-            if not _is_chrome_endpoint(base):
-                continue
-            ws_url = _page_ws_url(base)
-            if not ws_url:
-                continue
-        cookies = _get_all_cookies(ws_url)
-        if not cookies:
-            continue
+    for base, cookies in _iter_cdp_cookies(config):
         found = _pair_from_cookies(cookies)
         if all(name in found for name in X_COOKIE_NAMES):
-            _log(f"read a complete X cookie pair from a live Chrome session at {base}")
+            _log(f"read a complete X cookie pair from a live browser session at {base}")
             return {name: found[name] for name in X_COOKIE_NAMES}
         if found:
             _log(
-                f"live Chrome at {base} had an incomplete pair "
+                f"live browser at {base} had an incomplete pair "
                 f"({sorted(found)}); ignoring per no-half-pair rule"
             )
     return None
+
+
+def read_reddit_cookie(config: Optional[Dict[str, Any]] = None) -> Optional[tuple[str, str]]:
+    """Read the login only through the configured Reddit profile endpoint."""
+    base = reddit_cdp_endpoint(config)
+    if not base:
+        return None
+
+    if not _browser_product(base).startswith("edg/"):
+        return None
+    ws_url = _page_ws_url(base)
+    if not ws_url:
+        return None
+    urls = tuple(f"https://{host}/" for host in _REDDIT_CDP_HOSTS)
+    cookies = _get_cookies(ws_url, urls=urls)
+    return _reddit_cookie_from_cookies(cookies or [])

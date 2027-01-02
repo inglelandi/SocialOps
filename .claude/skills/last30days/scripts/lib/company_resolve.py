@@ -54,10 +54,10 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
-from . import grounding, http, log
-from .company_names import name_key
+from . import env, grounding, http, log, public_host
+from .company_names import drop_leading_the, name_key, name_words
 
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 TIMEOUT_SECONDS = 5
@@ -91,8 +91,6 @@ _LANGUAGE_OR_OS_CLASSES = frozenset({
     "Q9143",  # programming language
     "Q9135",  # operating system
 })
-# A person recorded as chief executive of more organizations than this is not
-# checked further; the answer would be "more than one" or a very large fetch.
 _MAX_LED_ORGANIZATIONS = 5
 
 _GENERIC_TOPIC_WORDS = frozenset({
@@ -110,8 +108,6 @@ _COMMON_TECH_TERMS = frozenset({
     "postgres", "mysql", "redis", "kubernetes", "docker",
 })
 
-# Directories, news, and social profiles that Exa often ranks near a named
-# company's own site. A hit on one of these is not an official homepage.
 _EXA_DIRECTORY_HOSTS = frozenset({
     "wikipedia.org", "crunchbase.com", "linkedin.com", "bloomberg.com",
     "pitchbook.com", "facebook.com", "twitter.com", "x.com", "youtube.com",
@@ -121,9 +117,6 @@ _EXA_DIRECTORY_HOSTS = frozenset({
 })
 _EXA_HOMEPAGE_PATHS = frozenset({"", "/en", "/en-us", "/home"})
 EXA_COMPANY_SOURCE = "exa"
-# Trailing generic words dropped once when the compact topic is not the
-# registrable label ("Modal Labs" → modal.com). Not prefixes, and not "co"
-# (that would let StripeCo claim stripe.com).
 _TRAILING_LABEL_WORDS = frozenset({
     "labs", "lab", "ai", "hq", "inc", "technologies", "systems",
     "studio", "studios",
@@ -250,39 +243,47 @@ def _registrable_label(host: str) -> str:
 
     ``stripe.com`` → ``stripe``; ``foo.co.uk`` → ``foo``;
     ``stripeco.example.org`` → ``example``. Two-label ccSLDs in the last
-    two labels are ``co`` / ``com`` only; that is the repo's existing
-    conservative heuristic, not a public-suffix list.
+    two labels are ``co`` / ``com`` under a 2-letter ccTLD only; that is
+    the repo's existing conservative heuristic, not a public-suffix list.
     """
     labels = [part for part in host.split(".") if part]
     if len(labels) < 2:
         return ""
     name = (
         labels[-3]
-        if labels[-2] in {"co", "com"} and len(labels) >= 3
+        if labels[-2] in {"co", "com"} and len(labels[-1]) == 2 and len(labels) >= 3
         else labels[-2]
     )
     return _compact_name(name)
 
 
-def _compact_topic_keys(topic: str) -> tuple[str, ...]:
-    """Registrable-label keys for this topic: the compact name, then one trim.
+def _compact_topic_keys(topic: str, *, trim_generic: bool = True) -> tuple[str, ...]:
+    """Registrable-label keys for this topic: the exact names, then one trim.
 
-    After the full compact name fails, one trailing generic word (labs, ai,
-    hq, ...) may be dropped from the topic. The domain is never trimmed, and
-    a shared prefix is never a match.
+    A conventional leading "The" may be present or absent in the domain
+    (``The Trade Desk`` → ``tradedesk`` or ``thetradedesk``). After those
+    exact forms fail, one trailing generic word (labs, ai, hq, ...) may be
+    dropped from the topic. The domain is never trimmed, and a shared
+    prefix is never a match.
     """
     keys: list[str] = []
     seen: set[str] = set()
 
-    def add(text: str) -> None:
-        key = _compact_name(name_key(text)) or _compact_name(text)
+    def keep(key: str) -> None:
         if key and key not in seen:
             seen.add(key)
             keys.append(key)
 
+    def add(text: str) -> None:
+        key = _compact_name(name_key(text)) or _compact_name(text)
+        keep(key)
+        words = name_words(text)
+        if key and drop_leading_the(words) is not words:
+            keep("the" + key)
+
     add(topic)
     words = topic.split()
-    if len(words) >= 2:
+    if trim_generic and len(words) >= 2:
         last = re.sub(r"[^a-z0-9]+", "", words[-1].casefold())
         if last in _TRAILING_LABEL_WORDS:
             add(" ".join(words[:-1]))
@@ -300,27 +301,12 @@ def _exa_hit_site(url: str) -> tuple[str, str, str] | None:
     return label, _exa_homepage(url), f"https://{host}/"
 
 
-def _exa_site_matches_topic(topic: str, url: str) -> bool:
-    """True when the URL's registrable label is this company, not a look-alike.
-
-    The compact topic (legal designators stripped via ``name_key``) must
-    equal the registrable label. If that misses, one trailing generic word
-    may be dropped from the topic (``Modal Labs`` → ``modal.com``). Shared
-    prefixes (``StripeCo`` / ``stripe.com``) and a matching first label on
-    someone else's domain (``stripeco.example.org``) do not count.
-    """
-    hit = _exa_hit_site(url)
-    return bool(hit) and hit[0] in _compact_topic_keys(topic)
-
-
 def _exa_homepage(url: str) -> str:
     """The site root when the path is a homepage, else ''."""
-    parsed = urlparse(str(url).strip())
-    if parsed.scheme not in {"http", "https"}:
-        return ""
     host = _site_host(url)
     if not host:
         return ""
+    parsed = urlsplit(str(url).strip())
     path = (parsed.path or "").rstrip("/").lower()
     if path not in _EXA_HOMEPAGE_PATHS:
         return ""
@@ -336,17 +322,16 @@ def _pick_exa_official_site(topic: str, items: list[dict]) -> str:
     order. Homepages beat a host-root fallback within each of those
     tiers.
     """
-    keys = _compact_topic_keys(topic)
-    if not keys:
+    exact = _compact_topic_keys(topic, trim_generic=False)
+    if not exact:
         return ""
-    exact, *rest = keys
-    trimmed = rest[0] if rest else ""
+    trimmed = tuple(key for key in _compact_topic_keys(topic) if key not in exact)
 
-    def first_site(want: str) -> str:
+    def first_site(wanted: tuple[str, ...]) -> str:
         fallback = ""
         for item in items:
             hit = _exa_hit_site(str(item.get("url") or ""))
-            if not hit or hit[0] != want:
+            if not hit or hit[0] not in wanted:
                 continue
             homepage, host_root = hit[1], hit[2]
             if homepage:
@@ -368,6 +353,8 @@ def _exa_site_fallback(
     that company index (``none``) or must stay on keyword SERPs (``human``,
     ``software``).
     """
+    if env.web_backend(config or {}) not in ("auto", "exa"):
+        return {}
     api_key = grounding.exa_api_key(config)
     if not api_key:
         return {}
@@ -542,9 +529,47 @@ def _company_led_by(person_id: str) -> dict[str, Any] | None:
     return led[0]
 
 
+_RESERVED_HOST_SUFFIXES = frozenset({"localhost", "local", "internal", "localdomain", "arpa"})
+_VALID_HOST_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+)
+_VALID_TLD_RE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{2,59}")
+
+
 def _site_host(url: str) -> str:
-    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(url).strip().casefold()).split("/", 1)[0]
-    return host.split(":", 1)[0].removeprefix("www.")
+    raw = str(url).strip() if url is not None else ""
+    if not raw or "\\" in raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if not parsed.netloc.isascii() or "%" in parsed.netloc:
+        return ""
+    if port is not None and not (
+        (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    ):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or not _VALID_HOST_RE.fullmatch(host):
+        return ""
+    if public_host._parse_ip_literal(host) is not None:
+        return ""
+    labels = host.split(".")
+    if host == "localhost" or labels[-1] in _RESERVED_HOST_SUFFIXES:
+        return ""
+    if not _VALID_TLD_RE.fullmatch(labels[-1]):
+        return ""
+    bare = host.removeprefix("www.")
+    if "." not in bare:
+        return ""
+    return bare
 
 
 def _official_site(sites: list[dict[str, Any]]) -> str:
@@ -556,7 +581,13 @@ def _official_site(sites: list[dict[str, Any]]) -> str:
     is that host's root.
     """
     if len(sites) == 1:
-        return _value(sites[0])
+        raw = _value(sites[0])
+        if not isinstance(raw, str):
+            return ""
+        candidate = raw.strip()
+        if not _site_host(candidate) or not public_host.is_public_address_syntax(candidate):
+            return ""
+        return candidate
     hosts = [_site_host(_value(site)) for site in sites]
     if not hosts:
         return ""
@@ -639,7 +670,7 @@ def _subsidiary_names(entity: dict[str, Any]) -> list[str]:
 def _carries_designator(name: str, key: str) -> bool:
     """True when the name ends in a legal designator ("... Corporation"), which
     a nickname ("Big Blue") never does: the key is the name without one."""
-    plain = " ".join(re.sub(r"[^\w\s]", " ", name).casefold().split())
+    plain = " ".join(drop_leading_the(name_words(name)))
     return plain != key
 
 
